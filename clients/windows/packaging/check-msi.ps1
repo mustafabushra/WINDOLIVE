@@ -198,10 +198,14 @@ Write-Host "app: started, Settings saved an encrypted key, the talk shortcut ans
 $Python = Join-Path $InstallDir "brain\python\python.exe"
 & $Python -I -B -c "import windolive.cli, pywintypes, win32api, win32con, win32job, mcp.os.win32.utilities; print('installed brain imports')"
 if ($LASTEXITCODE -ne 0) { throw "the installed brain does not import" }
-# Voice for any key: the installed Whisper model loads from Program Files
-# (read only) and transcribes, without downloading anything.
-$env:WINDOLIVE_MODELS_DIR = ""
-& $Python -I -B -c "from windolive.audio import local_speech as l; d = l.model_dir('whisper:small'); assert 'Program Files' in str(d) or 'Windolive' in str(d), d; assert l.installed('whisper:small'); m = l.Model('whisper:small'); print('installed speech ok:', repr(m.transcribe(bytes(32000), 16000)), d)"
+# Voice for any key: the installed app fetches the Whisper model the way a
+# customer's does (into the person's own folder, SHA-256 checked), and the
+# installed runtime transcribes with it. The MSI itself carries no model.
+if (Test-Path -LiteralPath (Join-Path $InstallDir "brain\models")) { throw "the installed app carries speech models" }
+$env:WINDOLIVE_MODELS_DIR = Join-Path ([System.IO.Path]::GetTempPath()) "windolive-check-models"
+& $Python -I -B -m windolive.cli speech-model install whisper:small
+if ($LASTEXITCODE -ne 0) { throw "the installed app could not download the speech model" }
+& $Python -I -B -c "from windolive.audio import local_speech as l; d = l.model_dir('whisper:small'); assert l.installed('whisper:small'); m = l.Model('whisper:small'); print('installed speech ok:', repr(m.transcribe(bytes(32000), 16000)), d)"
 $SpeechOk = $LASTEXITCODE
 Remove-Item -LiteralPath env:WINDOLIVE_MODELS_DIR -ErrorAction SilentlyContinue
 if ($SpeechOk -ne 0) { throw "the installed on-device speech does not work" }
