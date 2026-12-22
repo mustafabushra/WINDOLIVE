@@ -1,26 +1,22 @@
-from io import BytesIO
-
 import pytest
-from PIL import Image, ImageDraw
+import pictures
 
 from windolive.privacy import FrameGuard, box_around, check, lit_outside
 
 
 def jpeg(draw):
-    im = Image.new("RGB", (400, 300), "black")
-    draw(ImageDraw.Draw(im))
-    b = BytesIO()
-    im.save(b, "JPEG", quality=90)
-    return b.getvalue()
+    im = pictures.plain((400, 300))
+    draw(im)
+    return im.jpeg(90)
 
 
-def app_only(d):
-    d.rectangle((250, 150, 380, 280), fill="white")  # the target app's window
+def app_only(im):
+    pictures.paint(im, (250, 150, 381, 281), "white")  # the target app's window
 
 
-def whole_screen(d):
-    app_only(d)
-    d.rectangle((0, 0, 200, 120), fill="#3366cc")  # another app
+def whole_screen(im):
+    app_only(im)
+    pictures.paint(im, (0, 0, 201, 121), (0x33, 0x66, 0xCC))  # another app
 
 
 def test_target_app_only_passes():
@@ -115,7 +111,5 @@ def test_other_apps_in_frame_fail():
 
 
 def test_lit_outside_share_uses_only_pixels_outside_the_box():
-    b = BytesIO()
-    Image.new("RGB", (2, 2), "white").save(b, "JPEG", quality=100)
     # One pixel is inside the (inclusive) box; the other three are all lit.
-    assert lit_outside(b.getvalue(), (0, 0, 0, 0)) == pytest.approx(1.0, abs=0.05)
+    assert lit_outside(pictures.jpeg((2, 2), "white", 100), (0, 0, 0, 0)) == pytest.approx(1.0, abs=0.05)

@@ -12,9 +12,7 @@ import uuid
 from collections import deque
 from contextlib import AsyncExitStack, asynccontextmanager, contextmanager, suppress
 from dataclasses import asdict, replace
-from io import BytesIO
 
-from PIL import Image
 
 from .. import draw, fast, instant
 from ..app_notes import AppNotes
@@ -33,6 +31,7 @@ from ..capture.ring import FrameRing
 from ..clock import SessionClock
 from ..commands import MAX_TYPE_CHARS, quote
 from ..decide import Question, get_decider
+from ..picture import Picture, jpeg_size
 from ..providers import get_provider
 from ..redact import error_text, redact
 from ..safety.acting import AgentActing, LockUnavailable
@@ -41,6 +40,7 @@ from ..safety.gate import TypedLine
 from ..tasks import TaskStore
 from ..tasks.routines import Recording
 from ..elements import ElementStore, FrontElements
+from ..fast import speak
 from ..types import Frame
 from .fast_session import FastRun, FastSession, arabic
 from .dispatch import DryRunOnly, MissingKey, SessionBrain, WireGate, WireSink, scripted
@@ -267,6 +267,8 @@ def failure_note(result, message: str) -> str:
     return message
 
 
+LIVE_RESTARTS, LIVE_RESTART_WINDOW_S = 2, 300.0  # a dropped conversation comes back by itself this often
+
 # How long stop waits for cancelled Live tools to send their "stopped" reply.
 LIVE_TOOL_STOP_WAIT_S = 2.0
 
@@ -399,6 +401,8 @@ class Session(FastSession):
         # mapped from the client clock), acked_t (the result came back).
         # Only the newest ACTION_TIMES_KEPT: the lines hold typed text, and a
         # long session must not keep all of it in memory.
+        # When the request came, until its first action is done.
+        self.asked_t: float | None = None
         self.action_times: deque[dict] = deque(maxlen=ACTION_TIMES_KEPT)
         self.media_seq = 0
         self.frame_guard = None  # optional per-frame privacy check (privacy.FrameGuard)
@@ -437,6 +441,9 @@ class Session(FastSession):
         self.last_fast = None
         self.fast_learn: dict[int, str] = {}
         self.fast_runs: dict[int, FastRun] = {}
+        self._live_asked = (None, False)  # live.start as the client asked for it
+        self.live_restarts: list[float] = []
+        self.not_done: dict[int, list[str]] = {}  # a job's steps that were refused, in plain words
         self.fast_choice = None  # a question about real choices, waiting for its answer
         self.open_question = None  # (brain clock, request, question): the next request may answer it
         self.numbered = None  # (brain clock, ElementTable, asked in Arabic): the numbers drawn on the app in front
@@ -665,15 +672,10 @@ class Session(FastSession):
         if previous is not None and payload == previous[0]:
             payload, w, h = previous
         else:
-            try:
-                image = Image.open(BytesIO(payload), formats=["JPEG"])
-            except Image.DecompressionBombError as exc:
-                raise ValueError("frame too large") from exc
-            with image as im:
-                if im.width * im.height > 16000000:
-                    raise ValueError("frame too large")
-                im.load()
-                w, h = im.size
+            w, h = jpeg_size(payload)
+            if w * h > 16000000:
+                raise ValueError("frame too large")
+            Picture.from_jpeg(payload)  # the whole frame can be read
         if self.frame_guard is not None and not self.frame_guard(payload):
             # Dropped before the ring, so no model ever sees it. A tripped
             # guard ends Live and any task at once; a frame of a new size
@@ -1229,6 +1231,15 @@ class Session(FastSession):
             envs = self.cfg.key_envs.get(vendor) or [vendor.upper() + "_API_KEY"]
             raise MissingKey(vendor, envs[0], self.platform)
 
+    def note_first_action(self, verb: str, now: float, observed) -> None:
+        """One line in the app's log per request: how long until something
+        happened on the PC. Speed is measured, not felt."""
+        if self.asked_t is None:
+            return
+        took, self.asked_t = now - self.asked_t, None
+        via = observed.get("via") if isinstance(observed, dict) else None
+        log(f"timing: first action ({verb}, {via or 'done'}) {took:.2f} s after the request")
+
     async def start(self, text, mode=None, provider=None, decider=None, key=None, user=False, context="", learn=None):
         """user=True only for tasks the user started in the app (typed, spoken,
         re-activated user task): their origin is "user" and the app may
@@ -1239,6 +1250,7 @@ class Session(FastSession):
         if not text.strip():
             raise ValueError("empty task")
         self.validate_mode(mode or self.mode)
+        self.asked_t = self.clock.now()
         if key is None and provider is None and self.fast_windows():
             # "الشغل" -> "افتح كروم بروفايل العمل", when the user taught it.
             text = self.fast_phrases().meaning(fast.key_of(text)) or text
@@ -1390,6 +1402,12 @@ class Session(FastSession):
                             # made every single step ask (0.9.6).
                             b.hints.append(extra)
                             b.private_hints.append(extra)
+                        if self.fast_windows() and (several := fast.jobs(t.title)):
+                            listed = "; ".join(f"{i}) {job}" for i, job in enumerate(several, 1))
+                            b.hints.append(
+                                f"The task has {len(several)} parts: {listed}. Do each one exactly once, in this "
+                                "order. When one is done go to the next, and write done only after the last."
+                            )
                         result = await b.run(t.title)
                     else:
                         result = await routines.replay(b, routine)
@@ -1417,6 +1435,7 @@ class Session(FastSession):
                         else f"not finished ({result.status})"
                     )
                 self.remember(t, outcome)
+                self.note_not_done(t, b)
                 self.fast_done = None  # only a fast command is taken back
                 try:
                     if self.fast_windows():
@@ -1435,6 +1454,10 @@ class Session(FastSession):
                     candidate = b.recording.candidate(result.status)
             else:
                 message = failure_message(result)
+                if result.status == "stopped" and b.refused is not None and self.fast_windows():
+                    # Which step, and why: never a bare "command failed".
+                    line, error, reason = b.refused
+                    message = speak.failed(line, error, reason, arabic(t.title))
                 if result.status == "timeout" or timed_out(result.error or ""):
                     message = with_hint(message, slow_local_hint(self.cfg, self.platform))
                 self.tasks.note(failure_note(result, message), t.id)
@@ -1484,6 +1507,20 @@ class Session(FastSession):
         "mode_unavailable": "that mode is not available",
         "guide_mode": "Guide mode never acts; switch to Background or Drive to run it",
     }
+
+    def instant_failure(self, t, b, lines, at):
+        """What the user reads when line `at` of a command without a model
+        did not run: which part it was, why, and what had worked."""
+        if b.refused is None:
+            why = "guide_mode" if b.cfg.guide else "stopped"
+        elif self.fast_windows():
+            line, error, reason = b.refused
+            return speak.failed(line, error, reason, arabic(t.title), lines[:at])
+        else:
+            why = b.refused[1] or "blocked by the safety gate"
+        why = self.INSTANT_ERRORS.get(why.split(":")[0], why)
+        return f"“{t.title[:80]}” did not run: {why}"[:300]
+
     # An instant scroll the app accepted, but the screen did not show it.
     SCROLL_NOT_SEEN = {
         "no_change": "scrolled, but nothing on screen moved. Point at what should scroll and say it again.",
@@ -1618,12 +1655,12 @@ class Session(FastSession):
                     lines = await self.numbered_lines(b, run, frame)
                 if run is not None:
                     b.gate.asked_for = frozenset(lines)
-                await b.raw(lines)
+                at = await self.run_lines(b, list(lines), arabic(t.title))
                 failed = [m for m in b.timings if m.extra.get("error") or m.extra.get("verdict") == "deny"]
-                ran = not failed and len(b.timings) >= len(lines)
+                ran = not failed and at >= len(lines)
                 other = None
                 if run is not None and failed and (why := failed[0].extra.get("error")):
-                    other = await self.fast_failed(t, b, run, lines, why)
+                    other = await self.fast_failed(t, b, run, lines, at, why)
                     if other == "planner":
                         takeover = why
                     ran = ran or other == "ran"
@@ -1646,19 +1683,10 @@ class Session(FastSession):
                 await self.emit("error", code="instant", message=f"“{t.title[:80]}”: {why}"[:300])
             elif not ran:
                 self.stopped.add(t.id)
-                why = (
-                    failed[0].extra.get("error")
-                    if failed and failed[0].extra.get("error")
-                    else (
-                        "guide_mode"
-                        if failed and b.cfg.guide
-                        else "blocked by the safety gate"
-                        if failed
-                        else "stopped"
-                    )
-                )
-                why = self.INSTANT_ERRORS.get(why.split(":")[0], why)
-                await self.emit("error", code="instant", message=f"“{t.title[:80]}” did not run: {why}"[:300])
+                message = self.instant_failure(t, b, lines, at)
+                if self.fast_windows():
+                    self.tasks.note(message, t.id)
+                await self.emit("error", code="instant", message=message)
             else:
                 status = "done"
                 if run is not None:
@@ -1722,6 +1750,7 @@ class Session(FastSession):
 
         if self.live is not None or self.guard_tripped():
             return
+        self._live_asked = (provider, speak)
         self.live_starts += 1  # before any await or refusal: this attempt reports for itself
         cfg = self.cfg
         if provider is not None and not isinstance(provider, str):
@@ -1858,8 +1887,32 @@ class Session(FastSession):
             # and may even have stopped or been refused already (public #1374):
             # then `self.live` is None again, but this old end is not news.
             if notify and self.live is None and self.live_starts == starts:
-                detail = {"error": "live session closed"} if disconnected else {}
-                await self.emit("live.state", on=False, provider=agent.backend.name, **detail)
+                if not (disconnected and await self._live_again(agent)):
+                    detail = {"error": self._live_end(agent)} if disconnected else {}
+                    await self.emit("live.state", on=False, provider=agent.backend.name, **detail)
+
+    @staticmethod
+    def _live_end(agent) -> str:
+        why = agent.metrics.errors[-1] if agent.metrics.errors else ""
+        if not why or not getattr(agent.backend, "comes_back", False):
+            return "live session closed"
+        return f"live session closed ({redact(why)[:200]})"
+
+    async def _live_again(self, agent) -> bool:
+        """The conversation ended by itself (not by the user): start it
+        again, twice in five minutes at most. False: tell the user it ended."""
+        now = self.clock.now()
+        self.live_restarts = [t for t in self.live_restarts if now - t < LIVE_RESTART_WINDOW_S]
+        if not getattr(agent.backend, "comes_back", False) or len(self.live_restarts) >= LIVE_RESTARTS:
+            return False
+        self.live_restarts.append(now)
+        log(f"Live: {self._live_end(agent)}; starting it again")
+        provider, speak = self._live_asked
+        try:
+            await self.live_start(provider, speak=speak)
+        except (LiveStartError, ValueError):
+            pass  # live_start told the client why
+        return True
 
     async def ax_reply(self, timeout=2.0, show=None):
         """The client's `ax.result`: the elements of the target app, or of the

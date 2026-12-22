@@ -44,6 +44,7 @@ def usage_from(u: dict[str, Any]) -> Usage:
 
 
 class OpenAIRealtimeBackend:
+    comes_back = True  # a dropped conversation is started again
     max_fps = 0.5  # every image is a separate item billed on each reply
     # For about 2 s after an act, changed frames (mostly small crops) go out
     # faster so the model sees the result; keep_images bounds what stays billed.

@@ -1015,6 +1015,16 @@ pub const PROBLEM_SLOW_START: &str =
 pub const PROBLEM_BLOCKED: &str =
     "Windows or an antivirus blocked part of Windolive. Allow it in the antivirus or reinstall.";
 
+pub const PROBLEM_LIVE_ENDED: &str =
+    "The voice conversation dropped and did not come back. Press the shortcut to talk again.";
+pub const PROBLEM_TOO_LONG: &str = "The task took too long, so it was stopped.";
+pub const PROBLEM_REPEATING: &str = "The same step kept repeating and nothing changed, so I stopped.";
+pub const PROBLEM_NOT_SEEN: &str = "I could not see that it worked. Look at the screen, and tell me if it did not.";
+pub const PROBLEM_UNFINISHED: &str = "I tried many steps and did not finish. Say it another way, or in smaller parts.";
+pub const PROBLEM_WORKING: &str = "Still working on the last task. Say stop first, or wait a moment.";
+pub const PROBLEM_NO_SCREEN: &str = "The screen did not reach me, so nothing was done. Try again.";
+pub const PROBLEM_OTHER: &str = "Something went wrong. The details are in the log (right-click the icon by the clock).";
+
 /// A raw error in words the person can act on, or the error itself when
 /// none fits. The full text stays in app.log.
 pub fn plain_problem(error: &str) -> String {
@@ -1061,8 +1071,37 @@ pub fn plain_problem(error: &str) -> String {
         "proxy",
     ]) {
         PROBLEM_OFFLINE.into()
+    } else if has(&["live mode stopped", "live session closed", "live mode did not start"]) {
+        PROBLEM_LIVE_ENDED.into()
+    } else if has(&["exceeded its time limit"]) {
+        PROBLEM_TOO_LONG.into()
+    } else if has(&["kept repeating", "over and over"]) {
+        PROBLEM_REPEATING.into()
+    } else if has(&["without verification"]) {
+        PROBLEM_NOT_SEEN.into()
+    } else if has(&["without finishing"]) {
+        PROBLEM_UNFINISHED.into()
+    } else if has(&["stop the active task first", "busy session"]) {
+        PROBLEM_WORKING.into()
+    } else if has(&[
+        "no screen frame",
+        "stopped sending the screen",
+        "waiting for a fresh frame",
+    ]) {
+        PROBLEM_NO_SCREEN.into()
     } else {
         error.to_string()
+    }
+}
+
+/// `text` (already translated as far as the table goes) for an Arabic
+/// reader: an English sentence nobody translated says only that it failed.
+pub fn arabic_problem(text: String) -> String {
+    let arabic = text.chars().any(|c| ('\u{600}'..='\u{6ff}').contains(&c));
+    if arabic || text.trim().is_empty() {
+        text
+    } else {
+        crate::i18n::to_arabic(PROBLEM_OTHER)
     }
 }
 
@@ -1198,7 +1237,18 @@ mod tests {
             plain_problem("bind 127.0.0.1:8765: address already in use"),
             PROBLEM_PORT
         );
-        assert_eq!(plain_problem("Live mode stopped"), "Live mode stopped");
+        assert_eq!(
+            plain_problem("Live mode stopped: live session closed"),
+            PROBLEM_LIVE_ENDED
+        );
+        assert_eq!(
+            plain_problem("Live mode stopped: live session closed (HTTP 429 quota)"),
+            PROBLEM_LIMIT
+        );
+        assert_eq!(plain_problem("Task exceeded its time limit"), PROBLEM_TOO_LONG);
+        assert_eq!(plain_problem("something new"), "something new");
+        assert_eq!(arabic_problem("ما تم فتح «X»".into()), "ما تم فتح «X»");
+        assert!(arabic_problem("something new".into()).starts_with("صار"));
         assert_eq!(
             overlay_line(
                 "step 2: click at 5, 5 (not done, ok=false: input: SendInput was blocked part way (UIPI or a secure desktop); held keys released)"
@@ -1217,6 +1267,14 @@ mod tests {
             PROBLEM_OFFLINE,
             PROBLEM_KEY,
             PROBLEM_CREDIT,
+            PROBLEM_LIVE_ENDED,
+            PROBLEM_TOO_LONG,
+            PROBLEM_REPEATING,
+            PROBLEM_NOT_SEEN,
+            PROBLEM_UNFINISHED,
+            PROBLEM_WORKING,
+            PROBLEM_NO_SCREEN,
+            PROBLEM_OTHER,
             PROBLEM_LIMIT,
             PROBLEM_BUSY,
             PROBLEM_MODEL,

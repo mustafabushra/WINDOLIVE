@@ -11,7 +11,7 @@ binary PCM path a client mic uses, then `input.audio.end`. The brain is the
 real Hub, Session, Brain and safety gate in this process. The speech-to-text,
 the planner (fake:scripted) and the decider (fake) are stand-ins with fixed,
 seeded latencies, and the client is a simulated FixtureApp (a search
-field, a Search button and a result label, rendered with PIL), so every number
+field, a Search button and a result label, drawn as plain shapes), so every number
 is a property of Windolive's own pipeline under those stated latencies, not of
 any model or Mac.
 
@@ -54,11 +54,12 @@ import subprocess
 import sys
 import time
 import uuid
+import zlib
 from dataclasses import dataclass
-from io import BytesIO
 from pathlib import Path
 
-from PIL import Image, ImageDraw
+import numpy as np
+import simplejpeg
 
 ROOT = Path(__file__).resolve().parents[1]
 FIX = ROOT / "tests" / "fixtures" / "voice-bench"
@@ -157,9 +158,25 @@ SCENARIOS = {
 }
 
 
+def draw_text(im, x: int, y: int, text: str, color) -> None:
+    """A block pattern per character: other text gives other pixels, which is
+    all the brain's checks need (no model reads these frames)."""
+    for i, char in enumerate(text):
+        bits = zlib.crc32(char.encode())
+        for n in range(24):
+            if char != " " and bits >> n & 1:
+                left, top = x + i * 8 + n % 4 * 2, y + n // 4 * 2
+                im[top : top + 2, left : left + 2] = color
+
+
+def fill(im, box, color) -> None:
+    x0, y0, x1, y1 = box
+    im[y0 : y1 + 1, x0 : x1 + 1] = color
+
+
 class BenchFixture:
     """A simulated FixtureApp: a search field, a Search button and a result
-    label rendered with PIL, its accessibility table, a find bar and a
+    label drawn as plain shapes, its accessibility table, a find bar and a
     scroll offset. Commands change its state like the real app would."""
 
     def __init__(self):
@@ -172,23 +189,22 @@ class BenchFixture:
         self.tick = 0
 
     def render(self) -> bytes:
-        im = Image.new("RGB", (W, H), (236, 236, 236))
-        d = ImageDraw.Draw(im)
-        d.text((40, 60), "Fixture", fill=(0, 0, 0))
-        d.rectangle(FIELD, fill=(255, 255, 255), outline=(60, 120, 255) if self.focused else (180, 180, 180), width=2)
-        d.text((FIELD[0] + 8, FIELD[1] + 16), self.query or "Search", fill=(0, 0, 0) if self.query else (150, 150, 150))
-        d.rectangle(BUTTON, fill=(60, 120, 255))
-        d.text((BUTTON[0] + 40, BUTTON[1] + 16), "Search", fill=(255, 255, 255))
-        d.text((40, 220), self.result, fill=(0, 0, 0))
+        im = np.full((H, W, 3), 236, np.uint8)
+        x0, y0, x1, y1 = FIELD
+        draw_text(im, 40, 60, "Fixture", 0)
+        fill(im, FIELD, (60, 120, 255) if self.focused else (180, 180, 180))
+        fill(im, (x0 + 2, y0 + 2, x1 - 2, y1 - 2), 255)
+        draw_text(im, x0 + 8, y0 + 16, self.query or "Search", 0 if self.query else 150)
+        fill(im, BUTTON, (60, 120, 255))
+        draw_text(im, BUTTON[0] + 40, BUTTON[1] + 16, "Search", 255)
+        draw_text(im, 40, 220, self.result, 0)
         if self.scrolled:  # the page moved: the brain checks a scroll on the next frame
-            d.text((40, 260), f"Scrolled {self.scrolled}", fill=(0, 0, 0))
+            draw_text(im, 40, 260, f"Scrolled {self.scrolled}", 0)
         if self.busy:  # a live banner (a video, a ticker): pixels change, the accessibility table does not
-            d.rectangle(BANNER, fill=(30, 30, 40))
-            d.rectangle((0, BANNER[1], (self.tick * 53) % W, BANNER[1] + 12), fill=(255, 170, 0))
-            d.text((24, BANNER[1] + 40), f"LIVE {self.tick}", fill=(255, 255, 255))
-        buf = BytesIO()
-        im.save(buf, "JPEG", quality=70)
-        return buf.getvalue()
+            fill(im, BANNER, (30, 30, 40))
+            fill(im, (0, BANNER[1], (self.tick * 53) % W, BANNER[1] + 12), (255, 170, 0))
+            draw_text(im, 24, BANNER[1] + 40, f"LIVE {self.tick}", 255)
+        return simplejpeg.encode_jpeg(im, 70, "RGB", "420")
 
     def elements(self) -> list[dict]:
         """What the client's AX read returns for this fixture (ax.elements)."""

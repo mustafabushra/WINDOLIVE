@@ -3,15 +3,15 @@
 import asyncio
 import json
 from contextlib import asynccontextmanager
-from io import BytesIO
 
 import pytest
-from PIL import Image
+import pictures
 from mcp.shared.memory import create_connected_server_and_client_session
 
 from brain_host import as_brain_host
 from ws_test_server import APP_OWNER_TOKEN, owner_fields, socket_dir, ws_connection
 
+from windolive.picture import jpeg_size
 from windolive.config import Config
 from windolive.mcp import build
 from windolive.decide.fake import FakeDecider
@@ -28,9 +28,7 @@ DELETE = "press cmd+delete"
 
 
 def frame(seq=17, color="white"):
-    buf = BytesIO()
-    Image.new("RGB", (128, 96), color).save(buf, "JPEG")
-    return HEADER.pack(1, 0.5, seq) + buf.getvalue()
+    return HEADER.pack(1, 0.5, seq) + pictures.jpeg((128, 96), color)
 
 
 async def send(ws, kind, **data):
@@ -379,7 +377,7 @@ def test_local_observe_uses_capture_settings(monkeypatch):
     from windolive.capture.gate import downscale
     from windolive.types import DisplayGeometry
 
-    screen = Image.new("RGB", (128, 96), "white")
+    screen = pictures.plain((128, 96), "white")
     display = DisplayGeometry(1, 0, 0, 128, 96, 1)
 
     class Backend:
@@ -408,8 +406,7 @@ def test_local_observe_uses_capture_settings(monkeypatch):
         async with create_connected_server_and_client_session(build(session)) as client:
             result = await client.call_tool("windolive_observe", {})
         assert not result.isError
-        with Image.open(BytesIO(b64decode(result.content[1].data))) as image:
-            assert image.size == (64, 48)
+        assert jpeg_size(b64decode(result.content[1].data)) == (64, 48)
         assert session.capture.fps == cfg.fps
         assert session.capture.jpeg_quality == cfg.jpeg_quality
         assert session.capture.gate.threshold == cfg.change_threshold

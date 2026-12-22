@@ -548,7 +548,80 @@ fn windows_are_changed_by_name_and_checked() {
     );
     run("front", name).unwrap();
     run("close", name).unwrap();
-    assert!(!unsafe { IsWindow(Some(main)) }.as_bool(), "it closed");
+    // It is reported once the window is off the screen; an app takes it apart
+    // a moment later.
+    let until = Instant::now() + Duration::from_secs(2);
+    while unsafe { IsWindow(Some(main)) }.as_bool() {
+        assert!(Instant::now() < until, "it closed");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// The pointer goes to where the change happens and clicks nothing; a click
+/// by position on the taskbar, whose icons look alike, is refused.
+#[test]
+fn the_pointer_shows_the_change_and_never_clicks_the_taskbar_by_position() {
+    if !enabled() {
+        return;
+    }
+    use windolive_client_core::lines::Button;
+    use windolive_client_core::plan::PlannedEvent;
+    use windows::Win32::Foundation::{POINT, RECT};
+    use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetCursorPos, GetWindowRect, SetCursorPos};
+    use windows::core::w;
+
+    win::init().unwrap();
+    let _fx = fixture();
+    let mut b = win::backends(None, false).unwrap();
+    let pointer = || {
+        let mut p = POINT::default();
+        // SAFETY: a valid out structure.
+        unsafe { GetCursorPos(&mut p) }.unwrap();
+        (p.x, p.y)
+    };
+    // SAFETY: the fixture's own window, and the pointer of the test desktop.
+    let main = unsafe { FindWindowW(w!("WindoliveFixture"), None) }.expect("the fixture window");
+    b.input.window("front", "windolive-fixture").unwrap();
+    let mut r = RECT::default();
+    unsafe { GetWindowRect(main, &mut r) }.unwrap();
+    let away = (r.left + 5, r.bottom + 40);
+    unsafe { SetCursorPos(away.0, away.1) }.unwrap();
+    let start = pointer();
+    // Not the agent's pointer: it stays where the person left it.
+    b.input.may_point(false);
+    b.input.window("restore", "windolive-fixture").unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(pointer(), start);
+
+    b.input.may_point(true);
+    let since = Instant::now();
+    b.input.window("minimize", "windolive-fixture").unwrap();
+    let took = since.elapsed();
+    let at = pointer();
+    eprintln!("minimize shown in {took:?}: {start:?} -> {at:?}, window {r:?}");
+    assert!(
+        (r.left..r.right).contains(&at.0) && (r.top..r.top + 60).contains(&at.1),
+        "{at:?}"
+    );
+    assert!(took < Duration::from_millis(1500), "{took:?}");
+
+    // SAFETY: reads where the taskbar is, when this desktop has one.
+    let bar = unsafe { FindWindowW(w!("Shell_TrayWnd"), None) }.ok().and_then(|h| {
+        let mut r = RECT::default();
+        unsafe { GetWindowRect(h, &mut r) }.ok().map(|()| r)
+    });
+    let Some(bar) = bar else {
+        eprintln!("no taskbar here");
+        return;
+    };
+    let (x, y) = (((bar.left + bar.right) / 2) as f64, ((bar.top + bar.bottom) / 2) as f64);
+    let click = [
+        PlannedEvent::MouseMove { x, y },
+        PlannedEvent::MouseDown { button: Button::Left },
+        PlannedEvent::MouseUp { button: Button::Left },
+    ];
+    let e = b.input.post(&click, Mode::Drive, None).unwrap_err();
+    assert!(e.starts_with("taskbar_click"), "{e}");
 }
 
 /// A folder by name: opened, found again instead of opened twice, sorted,
@@ -588,10 +661,194 @@ fn a_folder_is_opened_sorted_minimized_and_closed_by_name() {
         assert_eq!(b.input.window(order, "Downloads").unwrap(), "window-sort");
         eprintln!("{order}: {} ms", since.elapsed().as_millis());
     }
+    let since = Instant::now();
+    assert_eq!(b.input.open("Downloads").unwrap(), "open-switch");
+    let took = since.elapsed();
+    eprintln!("open Downloads again: {} ms", took.as_millis());
+    assert!(took < Duration::from_secs(1), "{took:?}");
     b.input.window("minimize", "Downloads").unwrap();
     assert!(folders().iter().any(|(_, w)| w.minimized));
     b.input.window("close", "Downloads").unwrap();
     assert_eq!(folders().len(), before);
+}
+
+/// The question before a risky step, on a real desktop: Yes is off for the
+/// first moment, then on and with the keyboard; the question closes itself
+/// when its time is over or the task is stopped. In 0.9.7 Yes never came on
+/// and the question never closed.
+#[test]
+fn the_question_can_be_answered_and_closes_itself() {
+    if !enabled() {
+        return;
+    }
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        INPUT, INPUT_0, INPUT_KEYBOARD, IsWindowEnabled, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
+        VIRTUAL_KEY, VK_ESCAPE, VK_RETURN,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        BM_CLICK, FindWindowExW, FindWindowW, GetForegroundWindow, IsWindowVisible, PostMessageW,
+    };
+    use windows::core::{HSTRING, w};
+
+    static STOP: AtomicBool = AtomicBool::new(false);
+    fn stop() -> bool {
+        STOP.load(Ordering::SeqCst)
+    }
+    let open = |most_ms: u64| {
+        std::thread::spawn(move || {
+            let since = Instant::now();
+            let yes = win::ask::ask(
+                "أحذف الملف؟\nهذا يحذف.",
+                "Notepad",
+                true,
+                Duration::from_millis(most_ms),
+                stop,
+            );
+            (yes, since.elapsed())
+        })
+    };
+    // SAFETY: finds and reads our own dialog's windows.
+    let dialog = || {
+        let until = Instant::now() + Duration::from_secs(10);
+        loop {
+            // The window exists a moment before its buttons do; it shows once they are there.
+            if let Ok(h) = unsafe { FindWindowW(w!("#32770"), w!("WINDOLIVE")) }
+                && unsafe { IsWindowVisible(h) }.as_bool()
+            {
+                return h;
+            }
+            assert!(Instant::now() < until, "the question did not open");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    fn button(h: HWND, text: &str) -> Option<HWND> {
+        let text = HSTRING::from(text);
+        let mut found = None;
+        let mut look = vec![h];
+        while let Some(parent) = look.pop() {
+            let mut last = None;
+            // SAFETY: walks the dialog's own child windows.
+            while let Ok(child) = unsafe { FindWindowExW(Some(parent), last, None, None) } {
+                let mut name = [0u16; 64];
+                let n = unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowTextW(child, &mut name) } as usize;
+                if name[..n] == text[..] {
+                    found = Some(child);
+                }
+                look.push(child);
+                last = Some(child);
+            }
+        }
+        found
+    }
+    let tap = |vk: VIRTUAL_KEY| {
+        let rec = |flags: KEYBD_EVENT_FLAGS| INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: vk,
+                    dwFlags: flags,
+                    ..Default::default()
+                },
+            },
+        };
+        // SAFETY: two complete key records.
+        unsafe {
+            SendInput(
+                &[rec(Default::default()), rec(KEYEVENTF_KEYUP)],
+                size_of::<INPUT>() as i32,
+            )
+        };
+    };
+    let parts = windolive_windows::app::question_parts("أحذف الملف؟\nهذا يحذف.", "Notepad", true);
+    let settle = Duration::from_millis(win::ask::NOT_YET_MS as u64 + 900);
+
+    // Enter at once is not an answer; Enter once Yes is on is a yes.
+    let asked = open(30_000);
+    let h = dialog();
+    let yes = button(h, parts.yes).expect("a Yes button");
+    // SAFETY: plain reads.
+    assert!(!unsafe { IsWindowEnabled(yes) }.as_bool(), "Yes is off at first");
+    tap(VK_RETURN);
+    std::thread::sleep(settle);
+    assert!(!asked.is_finished(), "a key already on its way answered it");
+    assert!(unsafe { IsWindowEnabled(yes) }.as_bool(), "Yes came on");
+    assert_eq!(unsafe { GetForegroundWindow() }, h, "it has the keyboard");
+    tap(VK_RETURN);
+    assert!(asked.join().unwrap().0, "Enter is Yes");
+
+    // A click on Yes, a click on No, and Esc.
+    for (text, want) in [(Some(parts.yes), true), (Some(parts.no), false), (None, false)] {
+        let asked = open(30_000);
+        let h = dialog();
+        std::thread::sleep(settle);
+        match text {
+            Some(t) => {
+                let b = button(h, t).expect("the button");
+                // SAFETY: a click message to our own dialog's button.
+                unsafe { PostMessageW(Some(b), BM_CLICK, WPARAM(0), LPARAM(0)) }.unwrap();
+            }
+            None => tap(VK_ESCAPE),
+        }
+        assert_eq!(asked.join().unwrap().0, want, "{text:?}");
+    }
+
+    // Nobody answers: it goes by itself, as a no.
+    let (yes, took) = open(2_000).join().unwrap();
+    eprintln!("unanswered question: closed after {} ms", took.as_millis());
+    assert!(
+        !yes && took >= Duration::from_millis(1_900) && took < Duration::from_secs(6),
+        "{took:?}"
+    );
+
+    // The task is stopped: it goes at once.
+    let asked = open(30_000);
+    dialog();
+    STOP.store(true, Ordering::SeqCst);
+    let (yes, took) = asked.join().unwrap();
+    assert!(!yes && took < Duration::from_secs(5), "{took:?}");
+}
+
+/// A new folder is made where it was asked for and shown; Ctrl+Z there is
+/// never pressed by a plain key line, because it takes back the user's last
+/// file change, whenever that was.
+#[test]
+fn a_new_folder_is_made_and_ctrl_z_leaves_files_alone() {
+    if !enabled() {
+        return;
+    }
+    use windolive_client_core::plan::PlannedEvent;
+    win::init().unwrap();
+    let mut b = win::backends(None, false).unwrap();
+    let name = format!("windolive e2e {}", std::process::id());
+    let line = format!("Downloads new folder {name}");
+    assert_eq!(b.input.open(&line).unwrap(), "new-folder");
+    let path = std::path::PathBuf::from(std::env::var("USERPROFILE").unwrap())
+        .join("Downloads")
+        .join(&name);
+    assert!(path.is_dir(), "{path:?}");
+    assert!(b.input.open(&line).unwrap_err().starts_with("folder_exists"));
+
+    let until = Instant::now() + Duration::from_secs(20);
+    while !win::shell::files_in_front() {
+        assert!(Instant::now() < until, "no folder came to the front");
+        let _ = b.input.window("front", "Downloads");
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    let key = |k: &str| k.to_string();
+    let undo = [
+        PlannedEvent::KeyDown { key: key("control") },
+        PlannedEvent::KeyDown { key: key("z") },
+        PlannedEvent::KeyUp { key: key("z") },
+        PlannedEvent::KeyUp { key: key("control") },
+    ];
+    let refused = b.input.post(&undo, Mode::Drive, None).unwrap_err();
+    assert!(refused.starts_with("files_undo"), "{refused}");
+    assert!(path.is_dir());
+    b.input.window("undo_files", "").expect("the line the user said yes to");
+    std::fs::remove_dir(&path).unwrap();
+    let _ = b.input.window("close", "Downloads");
 }
 
 /// Installed apps are listed the way Windows lists them, Store apps too, and
@@ -616,7 +873,13 @@ fn installed_apps_are_listed_without_shells() {
         !store.iter().any(|n| n.contains("PowerShell") || n == "Command Prompt"),
         "{store:?}"
     );
-    eprintln!("taskbar: {:?}", win::shell::taskbar());
+    eprintln!("taskbar: {:?}", win::shell::taskbar_buttons());
+    // Once read, the list costs nothing: 0.9.7 read it again for every app.
+    let since = Instant::now();
+    let (again, _) = win::launch::apps(false);
+    let took = since.elapsed();
+    assert_eq!(again.len(), apps.len());
+    assert!(took < Duration::from_millis(100), "{took:?}");
     let mut b = win::backends(None, false).unwrap();
     let e = b.input.open("Definitely Not Installed").unwrap_err();
     assert!(e.starts_with("open_not_found"), "{e}");

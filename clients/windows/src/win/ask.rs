@@ -17,12 +17,13 @@ use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Controls::{
     TASKDIALOG_BUTTON, TASKDIALOG_NOTIFICATIONS, TASKDIALOGCONFIG, TDF_ALLOW_DIALOG_CANCELLATION, TDF_CALLBACK_TIMER,
-    TDF_RTL_LAYOUT, TDF_SIZE_TO_CONTENT, TDM_CLICK_BUTTON, TDM_ENABLE_BUTTON, TDN_CREATED, TDN_TIMER,
+    TDF_RTL_LAYOUT, TDF_SIZE_TO_CONTENT, TDM_CLICK_BUTTON, TDM_ENABLE_BUTTON, TDN_BUTTON_CLICKED, TDN_CREATED,
+    TDN_TIMER,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, HWND_TOPMOST, IDNO, IDYES, MB_ICONWARNING,
-    MB_RIGHT, MB_RTLREADING, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO, MessageBoxW, SWP_NOMOVE, SWP_NOSIZE, SendMessageW,
-    SetForegroundWindow, SetWindowPos,
+    BringWindowToTop, EnumChildWindows, GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId, HWND_TOPMOST,
+    IDNO, IDYES, MB_ICONWARNING, MB_RIGHT, MB_RTLREADING, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO, MessageBoxW,
+    SWP_NOMOVE, SWP_NOSIZE, SendMessageW, SetForegroundWindow, SetWindowPos, WM_NEXTDLGCTL,
 };
 use windows::core::{BOOL, HRESULT, PCWSTR, s, w};
 
@@ -30,7 +31,7 @@ use crate::app::question_parts;
 
 /// Keys and clicks already on their way when the question appears are not
 /// its answer.
-const NOT_YET_MS: usize = 700;
+pub const NOT_YET_MS: usize = 700;
 /// For this long the question takes the keyboard back if something (a
 /// flyout closing, a window opening) takes it.
 const HOLD_FOCUS_MS: usize = 3000;
@@ -55,8 +56,16 @@ pub fn note_opened() {
 }
 
 struct State {
+    /// Our own clock. The dialog's (`wparam` of TDN_TIMER) starts again at
+    /// zero whenever the callback answers S_FALSE, which left Yes disabled
+    /// and the question open for good (0.9.7).
+    opened: Instant,
     most_ms: usize,
     enabled: bool,
+    /// The question is closing itself: that is no early key.
+    closing: bool,
+    /// The Yes button's text.
+    yes: *const u16,
     stop: fn() -> bool,
 }
 
@@ -85,10 +94,36 @@ fn take_keyboard(h: HWND) {
     }
 }
 
+/// Yes was off while the dialog opened, so the keyboard went to No: give it
+/// to Yes, so that Enter is a yes and Esc a no, as the question shows.
+unsafe fn focus_yes(h: HWND, text: *const u16) {
+    unsafe extern "system" fn find(child: HWND, data: LPARAM) -> BOOL {
+        // SAFETY: `data` is the pair below, alive during EnumChildWindows.
+        unsafe {
+            let (want, found) = &mut *(data.0 as *mut (Vec<u16>, HWND));
+            let mut text = [0u16; 64];
+            let n = GetWindowTextW(child, &mut text) as usize;
+            if text[..n] == want[..] {
+                *found = child;
+            }
+            BOOL::from(found.0.is_null())
+        }
+    }
+    // SAFETY: `text` is the NUL-ended button text on `ask`'s stack; the
+    // messages go to the dialog itself, on its own thread.
+    unsafe {
+        let mut look = (PCWSTR(text).as_wide().to_vec(), HWND::default());
+        let _ = EnumChildWindows(Some(h), Some(find), LPARAM(&raw mut look as isize));
+        if !look.1.0.is_null() {
+            SendMessageW(h, WM_NEXTDLGCTL, Some(WPARAM(look.1.0 as usize)), Some(LPARAM(1)));
+        }
+    }
+}
+
 unsafe extern "system" fn on_event(
     h: HWND,
     what: TASKDIALOG_NOTIFICATIONS,
-    wparam: WPARAM,
+    _: WPARAM,
     _: LPARAM,
     data: isize,
 ) -> HRESULT {
@@ -104,12 +139,18 @@ unsafe extern "system" fn on_event(
                 Some(LPARAM(isize::from(on))),
             );
         };
+        if what == TDN_BUTTON_CLICKED {
+            // S_FALSE keeps the question open. While Yes is off the keyboard
+            // is on No, so an Enter meant for another window answered it.
+            return if state.enabled || state.closing { S_OK } else { S_FALSE };
+        }
         if what == TDN_CREATED {
             enable(false);
             take_keyboard(h);
         } else if what == TDN_TIMER {
-            let ms = wparam.0;
+            let ms = state.opened.elapsed().as_millis() as usize;
             if ms >= state.most_ms || (state.stop)() {
+                state.closing = true;
                 SendMessageW(
                     h,
                     TDM_CLICK_BUTTON.0 as u32,
@@ -124,8 +165,8 @@ unsafe extern "system" fn on_event(
             if !state.enabled && ms >= NOT_YET_MS {
                 state.enabled = true;
                 enable(true);
+                focus_yes(h, state.yes);
             }
-            return S_FALSE; // the clock runs on
         }
     }
     S_OK
@@ -152,8 +193,11 @@ pub fn ask(question: &str, front: &str, arabic: bool, most: Duration, stop: fn()
         },
     ];
     let mut state = State {
+        opened: Instant::now(),
         most_ms: most.as_millis() as usize,
         enabled: false,
+        closing: false,
+        yes: yes.as_ptr(),
         stop,
     };
     let mut flags = TDF_ALLOW_DIALOG_CANCELLATION | TDF_CALLBACK_TIMER | TDF_SIZE_TO_CONTENT;

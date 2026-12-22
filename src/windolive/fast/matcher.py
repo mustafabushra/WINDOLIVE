@@ -101,6 +101,7 @@ class Words:
 
 _DIACRITICS = re.compile(r"[\u0610-\u061a\u064b-\u065f\u0670\u06d6-\u06ed\u0640]")
 _APOSTROPHE = re.compile(r"(?<=\w)['’](?=\w)")
+_PLUS_PLUS = re.compile(r"(?i)\b(notepad|نوت ?باد|مفكر[ةه])\s*\+\+")
 _WORD = re.compile(r"[^\W_]+")
 
 
@@ -108,6 +109,7 @@ def split(text: str) -> Words:
     import unicodedata
 
     clean = _APOSTROPHE.sub("", _DIACRITICS.sub("", unicodedata.normalize("NFKC", text)))
+    clean = _PLUS_PLUS.sub(r"\1plus", clean)  # another program than Notepad
     out = Words(text=clean)
     for m in _WORD.finditer(clean):
         out.written.append(m.group())
@@ -138,9 +140,55 @@ def _drop_phrases(w: Words, phrases) -> Words:
     return out
 
 
+_DO = frozenset(("قم", "قومي", "قوم", "قوموا", "تقوم"))
+_NOUNS = {
+    fold(noun): verb
+    for verb, nouns in {
+        "افتح": "فتح",
+        "سكر": "اغلاق اقفال غلق قفل تسكير",
+        "صغر": "تصغير",
+        "كبر": "تكبير",
+        "ارفع": "رفع زيادة",
+        "وطي": "خفض تخفيض",
+        "شغل": "تشغيل",
+        "وقف": "ايقاف",
+        "اكتم": "كتم",
+        "اظهر": "اظهار عرض",
+        "اخفي": "اخفاء",
+        "ابحث": "البحث بحث",
+        "خذ": "اخذ التقاط",
+        "رتب": "ترتيب فرز",
+        "انشئ": "انشاء",
+    }.items()
+    for noun in nouns.split()
+}
+
+
+def _plain_verbs(w: Words) -> Words:
+    """ "قم بإغلاق المفكرة" is "سكر المفكرة", and "افتتح" is "افتح": the way
+    a voice model writes a request down."""
+    out = Words(text=w.text)
+    i = 0
+    while i < len(w):
+        word, written, span = w.folded[i], w.written[i], w.spans[i]
+        if word in _DO and i + 1 < len(w):
+            noun = w.folded[i + 1]
+            verb = _NOUNS.get(noun) or (_NOUNS.get(noun[1:]) if noun.startswith("ب") else None)
+            if verb:
+                word, written, span = fold(verb), verb, w.spans[i + 1]
+                i += 1
+        elif word in ("افتتح", "افتتحي", "افتتحلي"):
+            word = written = "افتح"
+        out.folded.append(word)
+        out.written.append(written)
+        out.spans.append(span)
+        i += 1
+    return out
+
+
 def clean(text: str) -> Words:
     """The request without politeness and wake words."""
-    w = _drop_phrases(split(text), _polite_phrases())
+    w = _plain_verbs(_drop_phrases(split(text), _polite_phrases()))
     return w.drop(lambda f: f not in catalog.POLITE_WORDS)
 
 
@@ -152,9 +200,22 @@ def _second_job(word: str) -> bool:
     return any(rest.startswith(s) for s in catalog.ACTION_STEMS)
 
 
+_ASKS = frozenset(map(fold, ("ممكن", "تقدر", "تقدري", "بتقدر", "فيك", "فيكي", "يمكنك")))
+
+
+def _polite_question(raw: str) -> bool:
+    """ "ممكن تفتح التنزيلات؟", "can you open Downloads?": speech is written
+    with a question mark, and it is a request all the same. The rest must
+    still be one exact command, so a real question stays one."""
+    body = raw.strip()
+    first = split(body).folded[:2]
+    asks = bool(first) and (first[0] in _ASKS or first in (["can", "you"], ["could", "you"], ["would", "you"]))
+    return asks and not any(q in body.rstrip("?؟ ") for q in "?؟")
+
+
 def guarded(raw: str, w: Words) -> str | None:
     """Why this request is not one fast command, or None when it may be."""
-    if "?" in raw or "؟" in raw:
+    if ("?" in raw or "؟" in raw) and not _polite_question(raw):
         return "question"
     if not w.folded:
         return "empty"

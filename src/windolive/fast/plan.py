@@ -5,7 +5,8 @@ cannot say on its own.
   "رتب التنزيلات بالتاريخ" -> `window ACTION "Name"`.
 * Follow-ups: "صغرها" right after "افتح التنزيلات" is that window.
 * A browser profile said with the browser: "افتح كروم بروفايل العمل".
-* Two to four commands in one sentence: "افتح التنزيلات ورتبها بالتاريخ".
+* A new folder: "سوي مجلد جديد في سطح المكتب اسمه تجربة".
+* Two to eight commands in one sentence: "افتح التنزيلات ورتبها بالتاريخ".
   Every part must be a fast command, else the whole request goes to the
   planner: half a job is never started.
 * A name the catalogue does not know ("افتح كشكول"): the client looks it up
@@ -20,13 +21,15 @@ from __future__ import annotations
 import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from urllib.parse import quote_plus
 
 from ..commands import parse_line, quote
-from . import catalog
+from . import catalog, numbers, undo
 from .matcher import (
     Match,
     Words,
     _name_key,
+    _site_at,
     clean,
     guarded,
     key_of,
@@ -34,8 +37,12 @@ from .matcher import (
 )
 from .text import fold, is_arabic, stem
 
-MAX_PARTS = 4
+MAX_PARTS = 8
 MAX_NAME_WORDS = 3
+# Not lines for the PC: the session draws or takes away the numbers itself.
+NUMBERS = "numbers show"
+NO_NUMBERS = "numbers hide"
+NEXT = "wait 60"  # between two parts that open nothing
 SETTLE = "wait 400"  # between two parts: the first one's window is drawn
 
 
@@ -117,6 +124,7 @@ _OBJECTS = _f(
 )
 _LINKS = _f("علي على ع ل الى الي في من to of on in at")
 _OR = _f("او or ام")
+_THIS = _f("هذا هذه هذي هاذي هاي ذي دي ده دا this")
 _EVERY = _f("كل جميع all every everything")
 
 # After "open" or "close" these are things inside an app, or the PC itself:
@@ -276,6 +284,14 @@ def match_window(w: Words, key: str) -> Plan | None:
         action, rest = "close", rest[1:]
     if action is None:
         return None
+    if len(rest) >= 2 and rest[0] in _THIS and action != "front":
+        # "سكر هذي المفكرة": the one being looked at, whatever its real name
+        # (Notepad++ is a notepad too): the window in front.
+        thing = [x for x in rest[1:] if x not in _OBJECTS]
+        if not thing or _named(thing):
+            line = f"window {action}"
+            return Plan((line,), LABELS[action], kind="window", id=action, key=key, clears_target=action == "close")
+        return None
     if (
         action == "front"
         and f[0] not in _f("switch رجع رجعلي")
@@ -389,6 +405,65 @@ def _file_search(place: str, said: str, key: str) -> Plan | None:
     return Plan((line,), f"بحث في {place}: {said}", kind="search", id=place, key=key, clears_target=True)
 
 
+_MAKE = _f("سوي سويلي اعمل اعملي اعمللي انشئ انشي انشيء حط ضيف اضف افتح create make add")
+_FOLDER = _f("مجلد فولدر مجلدا folder directory")
+_NEW = _f("جديد جديده new a")
+_CALLED = _f("اسمه اسمها باسم سمه سميه وسميه وسمه اسم بعنوان called named name")
+_DESKTOP = {
+    tuple(fold(w) for w in x.split())
+    for x in ("سطح المكتب", "المكتب", "الديسكتوب", "ديسكتوب", "desktop", "the desktop")
+}
+_PLACE_WORDS = _f("في ب داخل in inside علي على on")
+_BAD_NAME = re.compile(r'[\\/:*?"<>|]')
+
+
+def match_new_folder(w: Words, key: str) -> Plan | None:
+    """ "سوي مجلد جديد في سطح المكتب اسمه تجربة", "create a folder called
+    Trip in Downloads": made at once, by name, with nothing typed into
+    whatever is in front. Without a place or a name the planner looks."""
+    f = w.folded
+    if len(f) < 5 or f[0] not in _MAKE:
+        return None
+    i = 1
+    while i < len(f) and f[i] in _NEW | _f("لي me"):
+        i += 1
+    if i >= len(f) or f[i] not in _FOLDER:
+        return None
+    i += 1
+    while i < len(f) and f[i] in _NEW:
+        i += 1
+    n = next((k for k in range(i, len(f)) if f[k] in _CALLED), None)
+    if n is None:
+        return None
+    if n > i:
+        # "... في سطح المكتب اسمه تجربة": the place, then the name.
+        place, name = _folder_place(f[i:n]), w.source(n + 1, len(f))
+    else:
+        # "... اسمه تجربة في سطح المكتب": the last "in" is about the place.
+        at = max((k for k in range(n + 2, len(f)) if f[k] in _PLACE_WORDS), default=0)
+        place, name = (_folder_place(f[at:]), w.source(n + 1, at)) if at else ("", "")
+    if not place or not name or len(name) > 60 or _BAD_NAME.search(name):
+        return None
+    return Plan(
+        (f"open {quote(f'{place} new folder {name}')}",),
+        f"مجلد جديد في {place}: {name}",
+        kind="new_folder",
+        id=place,
+        key=key,
+        target=Target(place, f"open {quote(place)}"),
+    )
+
+
+def _folder_place(words: list[str]) -> str:
+    said = tuple(x for x in words if x not in _PLACE_WORDS)
+    if said in _DESKTOP or (said and (said[0][1:], *said[1:]) in _DESKTOP and said[0][0] in "بع"):
+        return "Desktop"
+    place = _place(list(said))
+    if not place and words and words[0].startswith("ب"):
+        place = _place([words[0][1:], *words[1:]])  # "بالتنزيلات"
+    return "" if place == "Files" else place
+
+
 # -------------------------------------------------------------- follow-ups
 
 
@@ -445,6 +520,40 @@ def match_open_side(w: Words, key: str) -> Plan | None:
     return Plan(lines, f"فتح {t.window} ({LABELS[side].rstrip(':')})", kind="window", id=side, key=key, target=t)
 
 
+_ON_SITE = _f("على علي عن ل for on")
+_ITS = _f("فيديو فيديوهات مقطع مقاطع قناه اغنيه اغاني video videos channel")
+_NOT_A_SEARCH = frozenset(
+    _stems(
+        _f(
+            "شاشه الشاشه كبيره يمين يسار كروم ايدج فايرفوكس متصفح المتصفح بروفايل بروفيل حساب حسابي نافذه تاب تبويب "
+            "صفحه جديد جديده الرئيسيه تلفزيون جوال full screen right left chrome edge firefox browser profile account "
+            "window tab new home tv phone this هذا هذي اخر last"
+        )
+    )
+)
+
+
+def match_site_on(w: Words, key: str) -> Plan | None:
+    """ "افتح يوتيوب على فيديو مشاري العفاسي", "open youtube for lofi beats":
+    that site, with the search already done."""
+    f = w.folded
+    if len(f) < 4 or f[0] not in catalog.OPEN_VERBS:
+        return None
+    site, n = _site_at(f, 1)
+    i = 1 + n
+    if site is None or site is not catalog.SITES[0] or i >= len(f) or f[i] not in _ON_SITE:
+        return None
+    i += 1
+    while i < len(f) and f[i] in _ITS:
+        i += 1
+    said = f[i:]
+    if not said or len(said) > 8 or any(x in _NOT_A_SEARCH for x in _stems(said)):
+        return None
+    query = w.source(i, len(f))
+    line = f"open {quote(site.url + quote_plus(query))}"
+    return Plan((line,), f"بحث {site.label}: {query}", kind="search", id=site.label, key=key, clears_target=True)
+
+
 # --------------------------------------------------------- browser profiles
 
 _PROFILE = _f("ببروفايل بالبروفايل بروفايل البروفايل بروفيل بروفايلي حساب profile")
@@ -472,7 +581,9 @@ def match_profile(w: Words, key: str) -> Plan | None:
         return None
     if f[at[0]] == "حساب" and not where:
         return None
-    skip = _LINKS | _f("with using the my باستخدام بحساب ب باسم اسمه named called جوجل قوقل google متصفح المتصفح")
+    skip = _LINKS | _f(
+        "الان الحين now please باستعمال with using the my باستخدام بحساب ب باسم اسمه named called جوجل قوقل google متصفح المتصفح"
+    )
     said = [i for i in range(1, len(f)) if i not in at and i not in where and f[i] not in skip]
     if not said or len(said) > 3 or said[-1] - said[0] != len(said) - 1:
         return None
@@ -508,29 +619,36 @@ def _from_match(m: Match) -> Plan:
 Matcher = Callable[[str], "tuple[Match | None, str]"]
 
 
+def _rewritten(w: Words) -> bool:
+    return any(w.text[a:b] != x for x, (a, b) in zip(w.written, w.spans, strict=True))
+
+
 def one(text: str, find: Matcher, last: Target | None) -> tuple[Plan | None, str]:
     """The fast plan of a request that is one command."""
     w = clean(text)
     raw = split(text)
     if len(raw) >= 3 and raw.folded[0] == "ودي" and (raw.folded[-1] in _SIDES or stem(raw.folded[-1]) in _SIDES):
         w = raw  # "ودي الوورد يمين" is "put", not the polite "ودي" (I'd like)
-    w = drop_place(w)
+    whole, w = w, drop_place(w)
     if why := guarded(text, w):
         # "افتح يوتيوب وابحث عن قطط" is one search: matcher reads it whole.
         m, _ = find(text)
         return (_from_match(m), "ok") if m is not None else (None, why)
     key = key_of(text)
     for p in (
+        match_new_folder(whole, key),  # "على سطح المكتب" is where it goes
         match_file_search(w, key),
         match_it(w, key, last),
         match_sort(w, key, last),
         match_profile(w, key),
         match_window(w, key),
         match_open_side(w, key),
+        match_site_on(w, key),
     ):
         if p is not None:
             return p, "ok"
-    m, why = find(w.source(0, len(w)))
+    # The words as cleaned: "قم بفتح" is read as "افتح".
+    m, why = find(" ".join(w.written) if _rewritten(w) else w.source(0, len(w)))
     if m is not None:
         return _from_match(m), "ok"
     return None, why
@@ -564,7 +682,16 @@ _JOIN = re.compile(
     re.I,
 )
 _GLUED = re.compile(r"(?:^|\s+)و(?=[^\W\d_]{2,})")
-_JOB_VERBS = frozenset(_VERBS) | catalog.OPEN_VERBS | _PUT | _SORT | catalog.SEARCH_VERBS | _f("خذ خد خود اخذ صور take")
+_JOB_VERBS = (
+    frozenset(_VERBS)
+    | catalog.OPEN_VERBS
+    | _PUT
+    | _SORT
+    | catalog.SEARCH_VERBS
+    | _f(
+        "خذ خد خود اخذ صور take سوي انشئ اعمل وريني ورني اظهر اخفي شيل شل تراجع كبر وطي ارفع نزل اكتم undo show hide mute"
+    )
+)
 
 
 def parts(text: str) -> list[str]:
@@ -594,6 +721,34 @@ def parts(text: str) -> list[str]:
     return [p.strip() for p in out if p.strip()]
 
 
+def _special(piece: str, before: tuple[str, ...]) -> Plan | None:
+    """The parts of a sentence that are not commands of their own: the numbers
+    on the buttons, and "تراجع" about the part said just before it."""
+    if numbers.asked(piece):
+        return Plan((NUMBERS,), "أرقام الأزرار", kind="numbers", id="show")
+    if numbers.hide(piece):
+        return Plan((NO_NUMBERS,), "إخفاء الأرقام", kind="numbers", id="hide")
+    if before and undo.bare(piece) and (back := undo.reverse(before)) is not None:
+        return Plan(back, "تراجع", kind="undo", id="undo")
+    return None
+
+
+def jobs(text: str) -> list[str]:
+    """The separate commands of a request that goes to the planner, [] when it
+    is one: only parts that each start with a command's own verb count, so a
+    list of things to buy or words to write is never cut up."""
+    if any(q in text for q in '"“”«»'):
+        return []
+    out = parts(split(text).text)
+
+    def starts(piece: str) -> bool:
+        first = (clean(piece).folded or [""])[0]
+        verbs = _JOB_VERBS
+        return first in verbs or _pronoun(first) in verbs or any(first.startswith(s) for s in catalog.ACTION_STEMS)
+
+    return out if 2 <= len(out) <= 12 and all(starts(p) for p in out) else []
+
+
 def plan(text: str, find: Matcher, last: Target | None = None) -> tuple[Plan | None, str]:
     """The lines for `text`, or (None, why) for the planner."""
     whole, why = one(text, find, last)
@@ -610,13 +765,15 @@ def plan(text: str, find: Matcher, last: Target | None = None) -> tuple[Plan | N
     browser = False
     web_site = ""
     target = last
+    before: tuple[str, ...] = ()  # the lines of the last part that did something
     for piece in pieces:
         first = clean(piece).folded[:1]
         if first and (first[0] in catalog.OPEN_VERBS or first[0] in _VERBS):
             verb = clean(piece).written[0]
         elif verb and first and not (_pronoun(first[0]) or first[0] in _JOB_VERBS):
             piece = f"{verb} {piece}"
-        p, reason = one(piece, find, target)
+        special = _special(piece, before)
+        p, reason = (special, "ok") if special is not None else one(piece, find, target)
         if p is None or p.scroll or p.kind == "learned" or p.fallback:
             return None, f"two jobs, and one is not a fast command ({reason})"
         if p.kind == "search" and lines:
@@ -635,9 +792,13 @@ def plan(text: str, find: Matcher, last: Target | None = None) -> tuple[Plan | N
             return None, "a page inside a browser that was just opened"  # which profile, which window: look
         browser = browser or (p.target is not None and p.target.window in _BROWSERS)
         if lines:
-            lines.append(SETTLE)
+            # Only a window that was just opened is still being drawn.
+            opened = lines[-1].startswith(("open ", "window front"))
+            lines.append(SETTLE if opened else NEXT)
         lines += p.lines
         labels.append(p.label)
+        if p.kind != "numbers":
+            before = () if p.kind == "undo" else p.lines
         target = p.target or (None if p.clears_target else target)
     return Plan(
         tuple(lines),
@@ -650,4 +811,4 @@ def plan(text: str, find: Matcher, last: Target | None = None) -> tuple[Plan | N
     ), "ok"
 
 
-__all__ = ["Plan", "Target", "attempt", "parts", "plan"]
+__all__ = ["NO_NUMBERS", "NUMBERS", "Plan", "Target", "attempt", "jobs", "parts", "plan"]

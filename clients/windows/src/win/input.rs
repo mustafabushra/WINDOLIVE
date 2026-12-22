@@ -8,7 +8,7 @@
 //! accepted counts as released: a blocked release stays tracked and is
 //! retried before the next input (`keys::let_go`).
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windolive_client_core::backend::Input;
 use windolive_client_core::plan::{Held, PlannedEvent};
@@ -29,6 +29,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use super::{monitor, probe};
 use crate::background::{self, Msg};
 use crate::keys::{self, EXTRA_INFO, Record};
+use crate::launch::WindowAction;
 use crate::winlist;
 
 /// Holds what the agent holds down in drive mode, so the modifier guard
@@ -154,7 +155,7 @@ fn background(events: &[PlannedEvent], target: TargetBinding) -> Result<&'static
 }
 
 /// The top-level window under a global point (0 for none).
-fn root_at(x: f64, y: f64) -> isize {
+pub(super) fn root_at(x: f64, y: f64) -> isize {
     // SAFETY: plain queries; a null window gives a null root.
     unsafe {
         let h = WindowFromPoint(POINT {
@@ -209,6 +210,31 @@ fn send(records: &[Record]) -> usize {
     unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) as usize }
 }
 
+/// Put the pointer on a point of the desktop, marked as our own input.
+pub(super) fn move_pointer(x: f64, y: f64) -> bool {
+    let (s, _) = screen_and_layout();
+    let (Ok(dx), Ok(dy)) = (keys::absolute(x, s[0], s[2]), keys::absolute(y, s[1], s[3])) else {
+        return false;
+    };
+    send(&[Record::Mouse {
+        dx,
+        dy,
+        data: 0,
+        flags: keys::MOUSEEVENTF_MOVE | keys::MOUSEEVENTF_ABSOLUTE | keys::MOUSEEVENTF_VIRTUALDESK,
+    }]) == 1
+}
+
+/// Whether the taskbar is under a point: its icons look alike in a picture,
+/// so a click there by position is a guess (0.9.7 opened another app).
+fn on_taskbar(x: f64, y: f64) -> bool {
+    let root = root_at(x, y);
+    root != 0
+        && matches!(
+            probe::class_name(HWND(root as *mut _)).as_str(),
+            "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+        )
+}
+
 /// The virtual screen and the foreground thread's keyboard layout.
 fn screen_and_layout() -> (keys::VirtualScreen, HKL) {
     // SAFETY: system metrics and the foreground thread's layout are plain reads.
@@ -237,6 +263,7 @@ impl WinInput {
         // The control bar is left out of screenshots, so the model may aim
         // at what lies under it: let the clicks fall through while we drive.
         let _through = super::bar::pass_through();
+        super::cue::stop();
         // SAFETY: GetAsyncKeyState only reads key state.
         keys::modifier_guard(
             &|vk| unsafe { GetAsyncKeyState(vk as i32) } < 0,
@@ -270,6 +297,9 @@ impl WinInput {
                 return Err("off_target_window: the pointer position is unknown".into());
             }
             keys::require_on_target(events, cursor, &on_target_at(target), owned_by(front_now(), target))?;
+        }
+        if target.is_none() && keys::press_points(events, cursor).iter().any(|p| on_taskbar(p.0, p.1)) {
+            return Err("taskbar_click: the taskbar's icons are not clicked by position".into());
         }
         // Full screen: the pointer glides where it goes, so the person sees
         // it move. Private mode keeps the exact path checked above.
@@ -339,12 +369,22 @@ impl Input for WinInput {
         super::launch::open(target)
     }
 
+    fn may_point(&mut self, may: bool) {
+        super::cue::set_on(may && self.held.is_empty());
+    }
+
     fn show(&mut self, marks: &[windolive_client_core::marks::Mark]) {
         super::marks::show(marks);
     }
 
     fn window(&mut self, action: &str, name: &str) -> Result<&'static str, String> {
-        let action = crate::launch::WindowAction::parse(action).ok_or("bad_command: unknown window action")?;
+        let action = WindowAction::parse(action).ok_or("bad_command: unknown window action")?;
+        if action == WindowAction::UndoFiles {
+            return self.undo_files();
+        }
+        if let WindowAction::Brighter | WindowAction::Dimmer = action {
+            return super::brightness::change(action == WindowAction::Brighter);
+        }
         super::window::run(action, name)
     }
 
@@ -356,6 +396,13 @@ impl Input for WinInput {
     ) -> Result<&'static str, String> {
         match mode {
             Mode::Background => background(events, target.ok_or("no_target_app")?),
+            // Never by a plain Ctrl+Z: `window undo_files` is the line the
+            // user is asked about first.
+            Mode::Drive if crate::launch::undoes(events, &self.held.names()) && super::shell::files_in_front() => Err(
+                "files_undo: File Explorer is in front, where ctrl+z takes back the last file move, copy, rename \
+                     or delete. If the user wants that, write: window undo_files"
+                    .into(),
+            ),
             Mode::Drive => self.drive(events, target),
             Mode::DryRun | Mode::Guide => Err("bad_command: nothing is posted in this mode".into()),
         }
@@ -375,6 +422,26 @@ impl Input for WinInput {
 }
 
 impl WinInput {
+    /// Ctrl+Z in File Explorer, once the user said yes to it: their answer
+    /// may have left it a moment before it is in front again.
+    fn undo_files(&mut self) -> Result<&'static str, String> {
+        let until = Instant::now() + Duration::from_millis(1500);
+        while !super::shell::files_in_front() {
+            if Instant::now() > until {
+                return Err("window_unchanged: no folder is in front, so nothing was undone".into());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let key = |k: &str| k.to_string();
+        let events = [
+            PlannedEvent::KeyDown { key: key("control") },
+            PlannedEvent::KeyDown { key: key("z") },
+            PlannedEvent::KeyUp { key: key("z") },
+            PlannedEvent::KeyUp { key: key("control") },
+        ];
+        self.drive(&events, None)
+    }
+
     /// `back`: a stop's let go (a held button returns to where it went down
     /// first); else `release all`. What Windows refuses stays held and owed,
     /// with the layout it went down with, so the next try maps it the same.

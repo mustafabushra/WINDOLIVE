@@ -840,6 +840,24 @@ fn window_lines_change_windows_only_with_real_control() {
     assert!(h.opened.borrow().is_empty() && h.posted.borrow().is_empty());
 }
 
+/// The pointer shows the person where things happen only while it is the
+/// agent's: with a target app, or in Background mode, it stays theirs.
+#[test]
+fn only_full_screen_with_real_control_may_move_the_pointer_to_show_a_step() {
+    let open = json!([{"cmd_id": "c1", "line": "open \"fixtureapp\"", "frame_seq": 1, "mode": "background"}]);
+    let (mut c, mut brain, h) = session(Mode::Background, true);
+    *h.may_point.borrow_mut() = true;
+    command(&mut brain, &mut c, open);
+    assert_eq!(h.opened.borrow().len(), 1);
+    assert!(!*h.may_point.borrow());
+    let (mut c, mut brain, h) = session(Mode::Drive, false);
+    c.cfg.drive_consent = true;
+    let line = json!([{"cmd_id": "c1", "line": "window front \"Notepad\"", "frame_seq": 1, "mode": "drive"}]);
+    let r = command(&mut brain, &mut c, line);
+    assert_eq!(r[0]["observed"]["via"], json!("window"), "{}", r[0]);
+    assert!(*h.may_point.borrow());
+}
+
 #[test]
 fn open_is_planned_in_dry_run_and_never_leaves_the_target() {
     let open = |name: &str, mode: &str| {

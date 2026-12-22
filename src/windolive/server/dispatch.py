@@ -3,18 +3,29 @@
 import base64
 import math
 import os
+import re
 import uuid
 from contextlib import suppress
-from io import BytesIO
 
-from PIL import Image
 from .. import draw
 from ..act.quartz import DryRunBackend
 from ..act.executor import Executor, ExecResult
 from ..brain.loop import STOPPED_BEFORE_SEND, Brain
 from ..clock import ActionTiming
-from ..commands import COORD_VERBS, ELEMENT_REF_VERBS, GUIDE_VERBS, MUTATING, Command, describe_command, parse_line
+from ..commands import (
+    COORD_VERBS,
+    ELEMENT_REF_VERBS,
+    GUIDE_VERBS,
+    MUTATING,
+    Command,
+    client_line,
+    describe_command,
+    parse_line,
+    quote,
+)
 from ..elements import _clean_text
+from ..instant import is_browser
+from ..picture import Picture
 from ..platforms import resolve_platform
 from ..act.keys import normalize_key
 from ..safety import plain
@@ -64,16 +75,15 @@ def crop_png(frame, a):
     """`copy X Y W H`: that region of `frame` as a base64 PNG with its size,
     clipped to the frame, or None when nothing of it is inside."""
     try:
-        img = Image.open(BytesIO(frame.jpeg))
+        img = Picture.from_jpeg(frame.jpeg)
         box = (max(0, a["x"]), max(0, a["y"]), min(img.width, a["x"] + a["w"]), min(img.height, a["y"] + a["h"]))
         if box[2] - box[0] < 2 or box[3] - box[1] < 2:
             return None
-        crop = img.crop(box).convert("RGB")
-        buf = BytesIO()
-        crop.save(buf, "PNG")
+        crop = img.crop(box)
+        png = crop.png()
     except Exception:
         return None
-    return dict(png=base64.b64encode(buf.getvalue()).decode("ascii"), width=crop.width, height=crop.height)
+    return dict(png=base64.b64encode(png).decode("ascii"), width=crop.width, height=crop.height)
 
 
 # Coordinate lines that post no input and read the turn's own frame (the
@@ -103,8 +113,7 @@ def stale(cmd, frame, latest, now):
     box = (min(x, u) - 8, min(y, v) - 8, max(x, u) + 9, max(y, v) + 9)
 
     def pixels(f):
-        with Image.open(BytesIO(f.jpeg)) as im:
-            return im.crop(box).tobytes()
+        return Picture.from_jpeg(f.jpeg).crop(box).pixels.tobytes()
 
     return pixels(frame) != pixels(latest)
 
@@ -337,7 +346,7 @@ class WireSink(Executor):
             await s.emit("ink.draw", shape="rect", params=cmd.args, color="#4285ff", ttl_ms=1200)
         item = dict(
             cmd_id=s.cmd_id,
-            line=cmd.raw,
+            line=client_line(cmd),
             seq=frame.seq,
             frame_seq=frame.seq,
             mode=s.mode,
@@ -375,6 +384,7 @@ class WireSink(Executor):
             return ExecResult(cmd, error=(reply or {}).get("error") or "no acknowledgement")
         if cmd.verb in MUTATING:
             acked = s.clock.now()
+            s.note_first_action(cmd.verb, acked, reply.get("observed"))
             s.acted.append((acked, cmd.verb, cmd.raw))
             s.action_times.append(
                 dict(
@@ -445,6 +455,20 @@ RECOVERY_HINTS |= {
     "window_unchanged": "the window did not change. Look at the screenshot for a question it may be asking, "
     "such as whether to save, and ask the user before answering that.",
 }
+RECOVERY_HINTS |= {
+    "brightness": "this screen's brightness cannot be changed from Windows (an external screen). Tell the user to "
+    "use the buttons on the screen itself.",
+    "taskbar_click": 'taskbar icons are never clicked: they look alike. Write open "Name" for an app, press '
+    "volumeup, volumedown or mute for the sound, win+a for quick settings, win+n for notifications.",
+    "files_undo": "File Explorer is in front, and undo there may take back an old move or delete. Only if the "
+    "user asked to undo a change to their files, write window undo_files.",
+    "folder_exists": "something with that name is there already. Tell the user with say, and ask for another name.",
+    "folder_name": "Windows takes no folder with that name. Tell the user with say, and ask for another name.",
+}
+# Refused by the client before anything was posted: safe in every mode too.
+NOT_POSTED_ERRORS = ("taskbar_click", "brightness", "files_undo", "folder_exists", "folder_name")
+ADDRESS_KEYS = frozenset(map(frozenset, (("control", "l"), ("control", "t"), ("option", "d"))))
+MAX_AGAIN = 4  # copies of a step that already worked before the task stops
 MAX_RECOVERIES = 2  # refusals in a row before the task stops
 FOCUS_REPORT_LAG_S = 1.2  # a client.state this long after a focus move reflects it
 
@@ -461,7 +485,7 @@ def recoverable(error, mode):
     if not isinstance(error, str):
         return None
     code = error.split(":")[0].strip()
-    if mode not in ("background", "dry-run") and code not in CHOICE_ERRORS + NOT_FOUND_ERRORS:
+    if mode not in ("background", "dry-run") and code not in (CHOICE_ERRORS + NOT_FOUND_ERRORS + NOT_POSTED_ERRORS):
         return None
     return RECOVERY_HINTS.get(code)
 
@@ -487,11 +511,18 @@ def client_to_session(at, frame):
 
 class SessionBrain(Brain):
     recording: Recording | None = None
+    # The last line that was refused: (line, the client's error, the gate's reason).
+    refused: tuple | None = None
     _recoveries = 0
     stops_on_refused_line = False  # _dispatch below stops or recovers on each line
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        self.refusals: list[Command] = []  # every refused line, for the report of the job
+        self._just_ran = ""  # the last line that worked, see _ran_already
+        self._again = 0
+        self._planned = False  # a model writes the lines
+        self._address = ""  # "bar": the browser's address bar was just asked for; "open": its link opened
         if isinstance(self.executor, WireSink):
             self.executor.stopping = self._stopping
             self.executor.releasing = lambda: self._releasing
@@ -582,6 +613,33 @@ class SessionBrain(Brain):
             # Guide mode refuses acting lines before they get a command id.
             return await Brain._dispatch(self, cmd, timing, frame, assessment, plan)
         s = self.executor.s
+        if self._planned and self.on_windows():
+            if (link := self.typed_link(cmd)) is not None:
+                # A web address: Windows opens it itself, in the user's
+                # browser, and nothing is sent to anybody.
+                if assessment:
+                    assessment.cancel()
+                cmd, assessment, plan = link, None, None
+                self._address = "open"
+            elif self._address == "open" and cmd.verb == "press" and cmd.args["keys"] == ["return"]:
+                self._address = ""
+                self._skip(cmd, timing, assessment, "the link is open already")
+                return
+            elif cmd.verb in MUTATING:
+                keys = frozenset(cmd.args["keys"]) if cmd.verb == "press" else frozenset()
+                if keys in ADDRESS_KEYS:
+                    self._address = "bar"
+                elif cmd.verb != "type":
+                    # Return in the address bar goes to a page or searches: it
+                    # sends nothing. Known only while a browser is in front.
+                    bar = self._address == "bar" and keys == {"return"}
+                    self.gate.address_line = bar and is_browser(self.frontmost_app())
+                    if bar and self.gate.address_line and assessment is not None:
+                        assessment.cancel()
+                        assessment = plan = None
+                    self._address = ""
+            if self._ran_already(cmd, timing, assessment):
+                return
         if (self.interrupted.is_set() or self.killswitch.stopped) and not self._releasing:
             self._not_run(cmd)
             if assessment:
@@ -609,6 +667,7 @@ class SessionBrain(Brain):
         try:
             await super()._dispatch(cmd, timing, frame, assessment, plan)
         finally:
+            self.gate.address_line = False
             if preview and s.sent_cmd_id != cmd_id:
                 # It showed where it would act but never went out (blocked,
                 # declined, stale target, repeat guard, stopped): the client
@@ -630,6 +689,9 @@ class SessionBrain(Brain):
             # goes on. Interrupting here dropped the turn's `done` (public #938).
             return
         if error or timing.extra.get("verdict") == "deny":
+            _, _, reason = (self.confirmed[-1] if self.confirmed else "").rpartition(" (denied: ")
+            self.refused = (cmd, str(error or ""), "" if error else reason)
+            self.refusals.append(cmd)
             self._done_summary = None
             # A previous click may have succeeded. Its screen cannot verify the refused step.
             self._refused_turn = True
@@ -647,6 +709,7 @@ class SessionBrain(Brain):
         elif cmd.verb == "note":
             await s.publish_tasks()
         elif cmd.verb in MUTATING:
+            self._just_ran = self._once(cmd)
             self._recoveries = 0
             if self.recording is not None and timing.extra.get("verdict") in ("allow", "confirm"):
                 hit = None
@@ -654,6 +717,59 @@ class SessionBrain(Brain):
                     x, y = ("x1", "y1") if cmd.verb == "drag" else ("x", "y")
                     hit = self._hit(cmd.args[x], cmd.args[y])
                 self.recording.acknowledge(cmd, hit)
+
+    def on_windows(self) -> bool:
+        """The user's own PC, not a session bound to one app."""
+        check = getattr(self.executor.s, "fast_windows", None)
+        return bool(check and check())
+
+    @staticmethod
+    def _once(cmd) -> str:
+        """The line, when running it a second time right after it worked can
+        only be a slip: a second screenshot, the same thing opened again."""
+        if cmd.verb == "open" or cmd.verb == "press" and "printscreen" in cmd.args["keys"]:
+            return cmd.raw
+        return ""
+
+    def _ran_already(self, cmd, timing, assessment) -> bool:
+        """A weaker model took the same screenshot three times and never got
+        to the other parts of the request. The second copy does not run, and
+        the model is told to go on with the next part."""
+        line = self._once(cmd)
+        if not line or line != self._just_ran or self._stopping():
+            return False
+        self._again += 1
+        self._skip(cmd, timing, assessment, "it already ran and worked")
+        self.feedback.append(
+            f"{cmd.raw} already ran and worked, so it was not run again. Go on with the next part of the task, "
+            "or write done if nothing is left."
+        )
+        if self._again > MAX_AGAIN:
+            self.refused = (cmd, "", "")
+            self.killswitch.trigger("the same step over and over")
+        return True
+
+    def _skip(self, cmd, timing, assessment, why) -> None:
+        """Not sent to the client, and nobody is asked about it."""
+        if assessment is not None:
+            assessment.cancel()
+        self._not_run(cmd)
+        timing.dispatched_t = self.clock.now()
+        timing.extra["verdict"] = "deny"
+        timing.extra["skipped"] = True
+        self.confirmed.append(f"{cmd.raw} (skipped: {why})")
+        self._finish_timing(timing)
+
+    def typed_link(self, cmd):
+        """`type "https://..."` with its Return, or typed into the address
+        bar just asked for, as `open "https://..."`; else None."""
+        if cmd.verb != "type":
+            return None
+        text = cmd.args["text"]
+        if not re.fullmatch(r"https?://[^\s\"<>]+[\r\n]*", text) or not (text[-1] in "\r\n" or self._address == "bar"):
+            return None
+        link = parse_line(f"open {quote(text.strip())}")
+        return link if isinstance(link, Command) else None
 
     def refuses_long_type(self, cmd, timing, assessment) -> bool:
         """A Windows Drive `type` line over WINDOWS_DRIVE_TYPE_CHARS is refused
@@ -723,6 +839,7 @@ class SessionBrain(Brain):
         return result
 
     async def run(self, task):
+        self._planned = True
         result = await super().run(task)
         await self.report_updates()
         return result

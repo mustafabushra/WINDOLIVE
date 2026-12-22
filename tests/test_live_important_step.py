@@ -1,9 +1,8 @@
 """Live checks the screen after important steps only, with no model call."""
 
 import asyncio
-from io import BytesIO
 
-from PIL import Image
+import pictures
 
 from windolive.live.agent import important_step, LiveAgent
 from windolive.types import Frame
@@ -34,9 +33,7 @@ def test_important_steps():
 
 
 def _frame(color: int, t: float) -> Frame:
-    buf = BytesIO()
-    Image.new("RGB", (320, 200), (color, color, color)).save(buf, format="JPEG")
-    return Frame(jpeg=buf.getvalue(), width=320, height=200, t=t)
+    return Frame(jpeg=pictures.jpeg((320, 200), (color, color, color)), width=320, height=200, t=t)
 
 
 class _Ring:

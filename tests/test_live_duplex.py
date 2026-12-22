@@ -5,11 +5,10 @@ import array
 import asyncio
 import base64
 import json
-from io import BytesIO
 from unittest.mock import AsyncMock
 
 import pytest
-from PIL import Image
+import pictures
 
 from windolive.config import Config
 from windolive.live import DEFAULT_LIVE, FALLBACKS, TOOLS, fallbacks, make_backend
@@ -17,6 +16,7 @@ from windolive.live import interactions as ia
 from windolive.live.fake import FakeLiveBackend
 from windolive.providers.base import ProviderError
 from windolive.server.session import Session
+from windolive.picture import jpeg_size
 from windolive.types import Frame
 
 KEY = "synthetic-gemini-key-123"
@@ -185,9 +185,7 @@ def test_audio_is_resampled_to_16_khz():
 
 def test_large_frames_are_scaled_to_1280_px():
     def jpeg(w, h):
-        buf = BytesIO()
-        Image.new("RGB", (w, h), (10, 20, 30)).save(buf, "JPEG")
-        return buf.getvalue()
+        return pictures.jpeg((w, h), (10, 20, 30))
 
     async def run():
         sock = FakeSocket()
@@ -199,8 +197,7 @@ def test_large_frames_are_scaled_to_1280_px():
         await b.close()
         video = [e for e in sock.sent if e["event_type"] == "input.video.append"]
         assert video[0]["mime_type"] == "image/jpeg" and video[0]["stream_id"] == "screen"
-        with Image.open(BytesIO(base64.b64decode(video[0]["data"]))) as im:
-            assert im.size == (1280, 800)
+        assert jpeg_size(base64.b64decode(video[0]["data"])) == (1280, 800)
         assert base64.b64decode(video[1]["data"]) == small
 
     asyncio.run(run())

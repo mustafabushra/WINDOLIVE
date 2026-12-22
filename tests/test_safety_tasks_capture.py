@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 from brain_host import as_brain_host
-from PIL import Image
+import pictures
 
 from windolive.capture.gate import ChangeGate, downscale, encode_jpeg, fit_size
 from windolive.capture.ring import FrameRing
@@ -1141,15 +1141,15 @@ def test_run_logs_are_owner_only(tmp_path):
 def test_fit_and_downscale():
     assert fit_size(3024, 1964, 1280) == (1280, 831)
     assert fit_size(800, 600, 1280) == (800, 600)
-    img = downscale(Image.new("RGB", (2560, 1600)), 1280)
+    img = downscale(pictures.plain((2560, 1600)), 1280)
     assert img.size == (1280, 800)
     assert encode_jpeg(img)[:2] == b"\xff\xd8"
 
 
 def test_change_gate():
     g = ChangeGate(threshold=2.0, heartbeat_s=1.0)
-    black = Image.new("RGB", (200, 100), "black")
-    white = Image.new("RGB", (200, 100), "white")
+    black = pictures.plain((200, 100), "black")
+    white = pictures.plain((200, 100), "white")
     assert g.check(black, 0.0)[:2] == (True, True)
     assert g.check(black, 0.2) == (False, False, 0.0)
     keep, changed, score = g.check(white, 0.4)

@@ -27,6 +27,8 @@ _SAID = frozenset(
     )
 )  # fmt: skip
 
+NEW_FOLDER = " new folder "  # taking one back would delete it
+
 _WINDOW = {"minimize": "front", "maximize": "restore", "left": "restore", "right": "restore"}
 _PRESS = {
     ("volumeup",): "volumedown",
@@ -44,6 +46,20 @@ def asked(text: str, age_s: float) -> bool:
     return (key in _BARE and 0 <= age_s <= BARE_S) or (key in _SAID and 0 <= age_s <= SAID_S)
 
 
+def new_folder(lines) -> str:
+    """The name of the folder `lines` made, "" when they made none."""
+    for line in lines:
+        p = parse_line(line)
+        if getattr(p, "verb", "") == "open" and NEW_FOLDER in (text := str(p.args["text"])):
+            return text.partition(NEW_FOLDER)[2]
+    return ""
+
+
+def bare(text: str) -> bool:
+    """Does `text` ask to take back, whatever ran before?"""
+    return key_of(text) in _BARE | _SAID
+
+
 def _reverse(line: str) -> str | None:
     p = parse_line(line)
     verb = getattr(p, "verb", "")
@@ -54,6 +70,8 @@ def _reverse(line: str) -> str | None:
         name, action = str(p.args["text"]), p.args["action"]
         if action == "desktop":
             return "window restore_all"
+        if action in ("brighter", "dimmer"):
+            return "window dimmer" if action == "brighter" else "window brighter"
         if action == "close":
             return f"open {quote(name)}" if name else None
         back = _WINDOW.get(action)
@@ -62,7 +80,7 @@ def _reverse(line: str) -> str | None:
         return f"window {back} {quote(name)}" if name else f"window {back}"
     if verb == "open":
         text = str(p.args["text"])
-        if ":" in text or " search " in text:
+        if ":" in text or " search " in text or NEW_FOLDER in text:
             return None
         return f"window minimize {quote(text.partition(' profile ')[0])}"
     return None

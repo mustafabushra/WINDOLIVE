@@ -244,7 +244,13 @@ fn yes(text: &str, style: MESSAGEBOX_STYLE) -> bool {
 /// Show `text` on the bar in `phase` (from any thread).
 fn show(text: &str, phase: Phase) {
     log(&format!("bar: {text}"));
-    super::bar::set(&tr(text), phase);
+    let shown = tr(text);
+    let shown = if phase == Phase::Problem && i18n::arabic() {
+        app::arabic_problem(shown)
+    } else {
+        shown
+    };
+    super::bar::set(&shown, phase);
     if let Some(&main) = MAIN.get() {
         // SAFETY: posting to our own window; a closed window only drops it.
         unsafe {
@@ -1691,6 +1697,7 @@ fn worker(rx: Receiver<Job>) {
                 continue;
             }
         };
+        TAKEN_BACK.store(false, Ordering::SeqCst);
         let result = ensure_brain(&exe, &mut brain).and_then(|ensured| {
             let a = app::args(&ensured.url, request, drive);
             let gate = Gate::new(consent::default_path(), false, Box::new(ask_consent));
@@ -1742,12 +1749,17 @@ fn confirmer() -> windolive_client_core::session::Confirmer {
         // A moment longer than the brain waits, which then knows that nobody
         // answered instead of hearing a no.
         let most = Duration::from_secs_f64(r.countdown_s.clamp(5.0, 600.0)) + Duration::from_millis(500);
-        let stop = || super::monitor::closing() || LIVE_STOP.load(Ordering::SeqCst);
+        let stop =
+            || super::monitor::closing() || LIVE_STOP.load(Ordering::SeqCst) || TAKEN_BACK.load(Ordering::SeqCst);
         let yes = super::ask::ask(&question, &front, arabic, most, stop);
         log(&format!("dialog: answered {}", if yes { "yes" } else { "no" }));
         yes
     })
 }
+
+/// The brain is not waiting for the answer to the question on screen any
+/// more (the user said "stop"): the question goes away, as a no.
+static TAKEN_BACK: AtomicBool = AtomicBool::new(false);
 
 /// The microphone and the speaker of a Live conversation, on the voice
 /// lane's own thread: no command and no dialog makes the voice wait.
@@ -1771,6 +1783,9 @@ impl DeskAudio {
 }
 
 impl windolive_client_core::lane::LiveAudio for DeskAudio {
+    fn question(&mut self, waiting: bool) {
+        TAKEN_BACK.store(!waiting, Ordering::SeqCst);
+    }
     fn mic(&mut self) -> Vec<u8> {
         let now = Instant::now();
         // Silent was just turned on: what is still playing stops now.
@@ -1843,6 +1858,7 @@ fn run_live(ensured: &crate::brain::Ensured, provider: Option<String>, drive: bo
             progress(&line);
         }
     });
+    TAKEN_BACK.store(false, Ordering::SeqCst);
     let live = windolive_client_core::runner::LiveHooks {
         provider,
         speak: true,

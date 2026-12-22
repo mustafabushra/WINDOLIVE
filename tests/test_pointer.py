@@ -4,14 +4,14 @@ over a unix socket, the frame guard and the session wiring. No TCP, no model."""
 import asyncio
 import json
 from contextlib import asynccontextmanager
-from io import BytesIO
 
 import msgpack
 import pytest
-from PIL import Image
+import pictures
 
 from ws_test_server import socket_dir, ws_connection, ws_endpoint
 
+from windolive.picture import jpeg_size
 from windolive.act.executor import Executor
 from windolive.act.quartz import DryRunBackend
 from windolive.brain import Brain, BrainConfig
@@ -46,13 +46,11 @@ APP = (100, 80, 300, 220)  # the target app's window in frame px; black elsewher
 
 
 def masked_jpeg(outside=False):
-    im = Image.new("RGB", (W, H), "black")
-    im.paste((200, 200, 200), APP)
+    im = pictures.plain((W, H), "black")
+    pictures.paint(im, APP, (200, 200, 200))
     if outside:
-        im.paste((255, 255, 255), (0, 0, 60, 60))  # something that is not the app
-    buf = BytesIO()
-    im.save(buf, "JPEG", quality=90)
-    return buf.getvalue()
+        pictures.paint(im, (0, 0, 60, 60), "white")  # something that is not the app
+    return im.jpeg(90)
 
 
 def ring_with(jpeg):
@@ -99,14 +97,14 @@ class FakeDexter:
             elif kind == "view":
                 await ws.send(pack("view_set", capture=self.capture.to_map()))
             elif kind == "warmup":
-                self.obs_sizes.add(Image.open(BytesIO(raw["frame"])).size)
+                self.obs_sizes.add(jpeg_size(raw["frame"]))
                 await ws.send(pack("warmup_done"))
             elif kind == "session_begin":
                 await ws.send(pack("session_ready", session_id=raw["session_id"]))
             elif kind == "session_end":
                 await ws.send(pack("session_ended", session_id=raw["session_id"]))
             elif kind == "obs":
-                self.obs_sizes.add(Image.open(BytesIO(raw["frame"])).size)
+                self.obs_sizes.add(jpeg_size(raw["frame"]))
                 await ws.send(pack("obs_ack", session_id=raw["session_id"], frame_id=raw["frame_id"]))
                 if raw["request"] and self.steps:
                     step_rows, status = self.steps.pop(0)

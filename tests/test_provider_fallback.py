@@ -146,3 +146,39 @@ def test_a_planner_without_backups_is_built_per_task(monkeypatch):
     sess.Session.planner_provider(me, "x")
     sess.Session.planner_provider(me, "x")
     assert built == ["x", "x"] and me._planners == {}
+
+
+def test_a_model_over_its_limit_is_left_alone_longer_each_time():
+    """0.9.7 log: two models out of their daily limit were asked again every
+    five minutes, 1.4 to 3 s of a job each time."""
+    now, asked = [0.0], []
+
+    class Counted(Stub):
+        async def stream(self, messages, **kw):
+            asked.append(self.name)
+            async for t in super().stream(messages, **kw):
+                yield t
+
+    stubs = {"a": Counted("a", ["HTTP 429 from x: quota"] * 9), "b": Counted("b", ["HTTP 429 from x"] * 9)}
+    stubs["c"] = Counted("c")
+    p = FallbackProvider("a", ["b", "c"], stubs.__getitem__, clock=lambda: now[0])
+    times = []
+    for minute in range(0, 120, 2):
+        now[0] = minute * 60.0
+        asked.clear()
+        assert run(p) == ["from c"]
+        if "a" in asked:
+            times.append(minute)
+    assert times == [0, 6, 26, 106]
+
+
+def test_the_switch_is_told_once_with_the_model_that_answered():
+    told = []
+    stubs = {"a": Stub("a", ["HTTP 429 from x"]), "b": Stub("b", ["HTTP 503 from x"]), "c": Stub("c")}
+    p = FallbackProvider("a", ["b", "c"], stubs.__getitem__)
+
+    async def on_switch(*what):
+        told.append(what)
+
+    p.on_switch = on_switch
+    assert run(p) == ["from c"] and told == [("a", "c", "limit")]

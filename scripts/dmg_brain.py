@@ -586,7 +586,7 @@ SMOKE_IMPORTS = (
     "windolive.cli",
     "windolive.server",
     "websockets",
-    "PIL",
+    "simplejpeg",
     "mss",
     "objc",
     "Quartz",

@@ -107,7 +107,7 @@ pub fn switch_to(h: HWND) -> Result<(), String> {
 }
 
 /// Wait until `done`, a short while.
-fn seen(done: impl Fn() -> bool, wait: Duration) -> bool {
+pub(super) fn seen(done: impl Fn() -> bool, wait: Duration) -> bool {
     let since = Instant::now();
     loop {
         if done() {
@@ -116,7 +116,7 @@ fn seen(done: impl Fn() -> bool, wait: Duration) -> bool {
         if since.elapsed() >= wait {
             return false;
         }
-        std::thread::sleep(Duration::from_millis(40));
+        std::thread::sleep(Duration::from_millis(10));
     }
 }
 
@@ -235,6 +235,10 @@ pub fn act(h: HWND, action: WindowAction) -> Result<&'static str, String> {
                 }
                 (shell::sort(h.0 as isize, action), "window-sort")
             }
+            // Keys, not a window change: see `WinInput::window`.
+            WindowAction::UndoFiles | WindowAction::Brighter | WindowAction::Dimmer => {
+                return Err("bad_command: this takes no window".into());
+            }
             // Every window, not one: see `run`.
             WindowAction::Desktop | WindowAction::RestoreAll => return all(action == WindowAction::RestoreAll),
             WindowAction::Close => {
@@ -301,5 +305,12 @@ pub fn run(action: WindowAction, name: &str) -> Result<&'static str, String> {
     if !matches!(action, WindowAction::Minimize | WindowAction::Close) && !launch::may_front(&known[i]) {
         return Err("denied: Windolive does not bring shells and script hosts to the front".into());
     }
-    act(probe::hwnd(windows[i].0), action)
+    let h = probe::hwnd(windows[i].0);
+    let shown = super::cue::before(h, action);
+    let done = act(h, action)?;
+    // It was behind another window or minimized: shown where it is now.
+    if !shown && !matches!(action, WindowAction::Minimize | WindowAction::Close) {
+        super::cue::arrived(h);
+    }
+    Ok(done)
 }

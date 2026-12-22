@@ -5,7 +5,7 @@ import threading
 from types import SimpleNamespace
 
 import pytest
-from PIL import Image
+import pictures
 
 from windolive import cli, providers
 from windolive.act import backend
@@ -44,7 +44,7 @@ def test_capture_loss(monkeypatch, tmp_path, capsys, when):
             if failures > 1:
                 retried.set()
             raise OSError("display lost")
-        return Image.new("RGB", (64, 48))
+        return pictures.plain((64, 48))
 
     async def stream(*args, images, **kwargs):
         turns.append(images[-1].seq)

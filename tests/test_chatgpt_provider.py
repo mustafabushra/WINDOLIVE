@@ -10,13 +10,12 @@ import json
 import os
 import stat
 import sys
-from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
 import pytest
-from PIL import Image
+import pictures
 from websockets.asyncio.client import unix_connect
 from websockets.asyncio.server import unix_serve
 
@@ -816,9 +815,7 @@ def test_one_codex_process_serves_many_turns(codex):
 
 # ------------------------------------------------- end to end: brain -> dry-run action
 def jpeg_frame(seq=1):
-    buf = BytesIO()
-    Image.new("RGB", (1280, 800), "white").save(buf, "JPEG")
-    return HEADER.pack(1, 0.5, seq) + buf.getvalue()
+    return HEADER.pack(1, 0.5, seq) + pictures.jpeg((1280, 800), "white")
 
 
 async def send(ws, kind, **data):

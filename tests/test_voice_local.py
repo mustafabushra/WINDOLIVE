@@ -504,7 +504,7 @@ def test_offline_decider_hears_requests_and_risk_in_other_languages():
 
 # ------------------------------------------------- the done checks, offline
 def _fake_capture(monkeypatch):
-    from PIL import Image
+    import pictures
 
     from windolive.types import DisplayGeometry
 
@@ -512,7 +512,7 @@ def _fake_capture(monkeypatch):
         name = "test"
 
         def grab(self, display, max_edge):
-            return Image.new("RGB", (320, 200), "white")
+            return pictures.plain((320, 200), "white")
 
     display = DisplayGeometry(1, 0, 0, 320, 200, 1.0)
     monkeypatch.setattr("windolive.capture.backends.make_backend", lambda *a, **k: Backend())
@@ -568,7 +568,7 @@ def test_spanish_request_drives_a_dry_run_session_through_the_scripted_model(off
     from windolive.audio import read_wav
     from windolive.providers.fake import FakeProvider
     from windolive.server import Hub
-    from PIL import Image
+    import pictures
 
     from windolive.server.session import HEADER
 
@@ -576,9 +576,7 @@ def test_spanish_request_drives_a_dry_run_session_through_the_scripted_model(off
         await ws.send(json.dumps(dict(type=kind, data=data)))
 
     def frame(seq=17):
-        buf = io.BytesIO()
-        Image.new("RGB", (128, 96), "white").save(buf, "JPEG")
-        return HEADER.pack(1, 0.5, seq) + buf.getvalue()
+        return HEADER.pack(1, 0.5, seq) + pictures.jpeg((128, 96), "white")
 
     wav = say_wav("abre una pestaña nueva", tmp_path / "es.wav", spanish_voice(), rate=24000)
     pcm, rate = read_wav(wav)

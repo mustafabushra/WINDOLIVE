@@ -42,7 +42,7 @@ from dataclasses import dataclass, field
 from typing import Any, Union
 
 from . import draw
-from .act.keys import MODIFIERS, normalize_key, parse_combo
+from .act.keys import KEY_CODES, MEDIA_KEYS, MODIFIERS, normalize_key, parse_combo
 from .open_links import link_error
 
 # Every drawing verb (draw.py); the `ink ` prefix takes any of them.
@@ -70,6 +70,8 @@ VERBS = {
     "ink",
     "copy",
 } | INK_VERBS
+# Key names every client knows as written (clients/windows/src/keys.rs NAMED).
+CLIENT_KEYS = KEY_CODES.keys() | MEDIA_KEYS | {"win", "ctrl", "alt", "enter", "esc", "backspace"}
 VERB_ALIASES = {
     "doubleclick": "double",
     "double_click": "double",
@@ -118,6 +120,7 @@ STRING_VERBS = {"type", "say", "done", "note", "point", "open"}
 WINDOW_ACTIONS = (
     "minimize", "maximize", "restore", "front", "close", "left", "right",
     "desktop", "restore_all", "sort_date", "sort_name", "sort_size", "sort_type",
+    "undo_files", "brighter", "dimmer",
 )  # fmt: skip
 _WINDOW_ALIASES = {
     "min": "minimize",
@@ -378,6 +381,18 @@ def _element_line(verb: str, verb_raw: str, verb_word: str, rest: str, raw: str,
     return Command(kind, args, line, index, source=raw if raw != line else None)
 
 
+def client_line(cmd: Command) -> str:
+    """`cmd` as it is sent to the client, which knows the plain key names
+    only: "press pagedown" for the "press page_down" the model wrote."""
+    if cmd.verb != "press":
+        return cmd.raw
+    written = cmd.raw.partition(" ")[2].split("+")
+    keys = cmd.args["keys"]
+    if "+" in keys or (len(written) == len(keys) and all(k.strip().lower() in CLIENT_KEYS for k in written)):
+        return cmd.raw
+    return "press " + "+".join(keys)
+
+
 def _window_line(verb_word: str, rest: str, raw: str, index: int) -> Parsed | None:
     """`window minimize "Downloads"`, `window maximize`."""
     m = re.match(r"([A-Za-z_]+)\b(.*)$", rest)
@@ -388,6 +403,10 @@ def _window_line(verb_word: str, rest: str, raw: str, index: int) -> Parsed | No
         return Rejected(raw=raw, reason=f"window needs one of: {', '.join(WINDOW_ACTIONS)}", index=index)
     tail = m.group(2).strip()
     name = "" if _unterminated_quote(tail) else _unquote(tail).strip()
+    if name and not name.isprintable() and "\\" in tail:
+        # A title with a path in it ("C:\new 1.txt - Notepad++") is written
+        # as it is on the screen: its \n is two letters, never a line break.
+        name = tail.strip()[1:-1].strip()
     if (tail and not name) or len(name) > MAX_OPEN_CHARS or (name and not name.isprintable()):
         return Rejected(
             raw=raw, reason=f"window {action} takes one quoted name (1-{MAX_OPEN_CHARS} chars)", index=index

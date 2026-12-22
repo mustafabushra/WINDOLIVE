@@ -3,9 +3,8 @@
 import asyncio
 import json
 from contextlib import asynccontextmanager
-from io import BytesIO
 
-from PIL import Image
+import pictures
 
 import pytest
 
@@ -256,9 +255,7 @@ def test_demo_script_is_valid_and_harmless():
 
 
 def _frame(seq=1):
-    buf = BytesIO()
-    Image.new("RGB", (1280, 800), "white").save(buf, "JPEG")
-    return HEADER.pack(1, 0.5, seq) + buf.getvalue()
+    return HEADER.pack(1, 0.5, seq) + pictures.jpeg((1280, 800), "white")
 
 
 async def _send(ws, kind, **data):

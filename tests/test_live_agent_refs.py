@@ -3,9 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-from io import BytesIO
 
-from PIL import Image
+import pictures
 
 from windolive.config import Config
 from windolive.server.session import Session
@@ -19,9 +18,7 @@ FIXTURE = [
 
 
 def _jpeg(w: int = 1280, h: int = 831) -> bytes:
-    buf = BytesIO()
-    Image.new("RGB", (w, h), "black").save(buf, "JPEG")
-    return buf.getvalue()
+    return pictures.jpeg((w, h), "black")
 
 
 def _session() -> Session:

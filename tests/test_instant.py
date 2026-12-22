@@ -8,10 +8,9 @@ import statistics
 import sys
 import time
 from contextlib import asynccontextmanager
-from io import BytesIO
 
 import pytest
-from PIL import Image
+import pictures
 
 from windolive import instant
 from windolive.commands import Command, Rejected, parse_line
@@ -237,9 +236,7 @@ def test_pointer_maps_through_region_or_display():
 
 # ------------------------------------------------------------- session wire
 def frame(seq=17, color="white", ts=0.5):
-    buf = BytesIO()
-    Image.new("RGB", (128, 96), color).save(buf, "JPEG")
-    return HEADER.pack(1, ts, seq) + buf.getvalue()
+    return HEADER.pack(1, ts, seq) + pictures.jpeg((128, 96), color)
 
 
 async def send(ws, kind, **data):
@@ -423,7 +420,9 @@ def test_instant_runs_through_gate_and_mode(monkeypatch):
             await send(ws, "input.text.append", text='type "sudo rm -rf ~"')
             assert (await until(ws, "computer.safety.finished"))["outcome"] == "block"
             err = await until(ws, "error", code="instant")
-            assert "did not run" in err["message"]
+            # The Windows app says it in plain words.
+            plain = "Could not type the text: it is blocked to keep your PC safe."
+            assert err["message"] == plain if sys.platform == "win32" else "did not run" in err["message"]
             await asyncio.wait_for(s.job, 1)
             assert not any(v == "type" for _, v, _ in s.acted)
 

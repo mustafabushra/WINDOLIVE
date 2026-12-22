@@ -26,6 +26,11 @@ pub trait LiveAudio {
     fn play(&mut self, pcm: &[u8]);
     /// Stop now and drop what is queued.
     fn flush(&mut self);
+    /// A question was put to the person (true), or the brain is not waiting
+    /// for its answer any more (false): the user said "stop", or its time
+    /// ran out. The session is busy showing that very question, so only the
+    /// lane hears this in time to take it off the screen.
+    fn question(&mut self, _waiting: bool) {}
 }
 
 /// Opens the sound devices, on the lane's thread.
@@ -35,6 +40,9 @@ pub type OpenAudio = Box<dyn FnOnce() -> Result<Box<dyn LiveAudio>, String> + Se
 const TICK: Duration = Duration::from_millis(10);
 /// How long the end of a lane waits for its thread.
 const END_WAIT: Duration = Duration::from_secs(2);
+
+/// The brain's status while a question waits for the person.
+const ASKING_LABEL: &str = "Waiting for you";
 
 enum Out {
     Text(String),
@@ -114,6 +122,7 @@ fn run<T: Transport>(
     let mut on = false; // Live is on: only then does the microphone go out
     let mut hushed = false;
     let mut seq = 0u32;
+    let mut asking = false;
     loop {
         // What the session sends, in its order, before anything else.
         loop {
@@ -176,8 +185,21 @@ fn run<T: Transport>(
                 Ok(BrainEvent::LiveActivity(a)) if a.interrupted => audio.flush(),
                 _ => {}
             },
+            Incoming::Text(s) if s.contains("\"confirm.request\"") => {
+                asking = true;
+                audio.question(true);
+            }
+            Incoming::Text(s) if asking && s.contains("\"computer.label.updated\"") => {
+                if let Ok(BrainEvent::Label(l)) = BrainEvent::parse(s)
+                    && l.label != ASKING_LABEL
+                {
+                    asking = false;
+                    audio.question(false);
+                }
+            }
             Incoming::Text(_) => {}
             Incoming::Closed => {
+                audio.question(false);
                 if let Ok(mut r) = reason.lock() {
                     *r = t.close_reason();
                 }
@@ -241,6 +263,7 @@ mod tests {
         played: Vec<u8>,
         flushes: usize,
         mic: Vec<Vec<u8>>,
+        questions: Vec<bool>,
         dropped: bool,
     }
     struct Fake(Arc<Mutex<Heard>>);
@@ -253,6 +276,9 @@ mod tests {
         }
         fn flush(&mut self) {
             self.0.lock().unwrap().flushes += 1;
+        }
+        fn question(&mut self, waiting: bool) {
+            self.0.lock().unwrap().questions.push(waiting);
         }
     }
     impl Drop for Fake {
@@ -332,6 +358,23 @@ mod tests {
             }
         }
         assert_eq!(sent, [8; 4]);
+    }
+
+    #[test]
+    fn a_question_is_taken_back_while_the_session_is_still_showing_it() {
+        let (_lane, mut brain, heard) = lane(); // the session reads nothing: it is in the dialog
+        let mut say = |kind: &str, data| brain.send_text(event(kind, data)).unwrap();
+        let label = |l: &str| json!({"label": l});
+        say("computer.label.updated", label("Working"));
+        say("computer.label.updated", label("Waiting for you"));
+        say(
+            "confirm.request",
+            json!({"confirm_id": "k", "summary": "x", "countdown_s": 60}),
+        );
+        say("computer.label.updated", label("Waiting for you"));
+        say("computer.label.updated", label("Paused")); // "stop", said out loud
+        say("computer.label.updated", label("Listening"));
+        until("taken back", || heard.lock().unwrap().questions == [true, false]);
     }
 
     #[test]

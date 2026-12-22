@@ -282,15 +282,12 @@ CACHE_S = 300.0  # a grounder answer is reused this long while its spot looks th
 
 def same_spot(a: Frame, b: Frame, x: int, y: int, r: int = 40, threshold: float = 6.0) -> bool:
     """Whether the square around (x, y) looks the same in both frames."""
-    from io import BytesIO
-
-    from PIL import Image, ImageChops, ImageStat
+    from ..picture import Picture, difference
 
     box = (max(0, x - r), max(0, y - r), min(a.width, x + r), min(a.height, y + r))
     try:
-        with Image.open(BytesIO(a.jpeg)) as ia, Image.open(BytesIO(b.jpeg)) as ib:
-            ca, cb = ia.convert("L").crop(box), ib.convert("L").crop(box)
-            return float(ImageStat.Stat(ImageChops.difference(ca, cb)).mean[0]) < threshold
+        ca, cb = (Picture.from_jpeg(f.jpeg).crop(box).gray() for f in (a, b))
+        return float(difference(ca, cb).mean()) < threshold
     except OSError:
         return False
 

@@ -43,6 +43,7 @@ from ..commands import (
 from ..decide import base as dq
 from ..decide.base import Decider
 from ..open_links import SCHEME
+from ..picture import Picture
 from ..providers.base import Message, Provider, ProviderError, blip_delay, next_step, unreadable_reply
 from ..redact import error_text
 from ..safety.gate import (
@@ -1659,10 +1660,6 @@ class Brain:
 
     def _inspect(self, cmd: Command, frame: Frame) -> None:
         """Crop the region from the newest frame for the next turn, plus AX info."""
-        from io import BytesIO
-
-        from PIL import Image
-
         a = cmd.args
         left, top = max(0, a["x"]), max(0, a["y"])
         right, bottom = min(frame.width, a["x"] + a["w"]), min(frame.height, a["y"] + a["h"])
@@ -1671,15 +1668,12 @@ class Brain:
             return
         box = (left, top, right, bottom)
         try:
-            img = Image.open(BytesIO(frame.jpeg))
-            crop = img.crop(box)
+            crop = Picture.from_jpeg(frame.jpeg).crop(box)
             scale = min(4.0, 640 / max(crop.width, crop.height, 1))
             if scale > 1:
-                crop = crop.resize((int(crop.width * scale), int(crop.height * scale)))
-            buf = BytesIO()
-            crop.convert("RGB").save(buf, "JPEG", quality=80)
+                crop = crop.resize((int(crop.width * scale), int(crop.height * scale)), "cubic")
             self.extra_images.append(
-                Frame(jpeg=buf.getvalue(), width=crop.width, height=crop.height, t=frame.t, label=f"inspect {box}")
+                Frame(jpeg=crop.jpeg(80), width=crop.width, height=crop.height, t=frame.t, label=f"inspect {box}")
             )
         except Exception as exc:
             self.feedback.append(f"inspect failed: {exc}")

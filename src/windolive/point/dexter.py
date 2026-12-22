@@ -25,12 +25,10 @@ import uuid
 from collections import deque
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from io import BytesIO
 from urllib.parse import urlsplit
 
-from PIL import Image, ImageDraw
-
 from ..config import ws_proxy
+from ..picture import Picture, bounds
 from . import wire
 from .gestures import Lane, classify, presses_twice, to_px
 from .wire import Rect
@@ -40,7 +38,29 @@ LIT = 24
 WARMUP_TIMEOUT_S = 240.0  # first MLX forward pass compiles kernels
 STEP_TIMEOUT_S = 10.0
 OPEN_TIMEOUT_S = 10.0
-CURSOR = [(0, 0), (0, 17), (4, 13), (7, 20), (10, 19), (7, 12), (12, 12)]
+# The pointer drawn into frames, its tip at the top left: # black, . white.
+CURSOR = """\
+#
+##
+#.#
+#..#
+#...#
+#....#
+#.....#
+#......#
+#.......#
+#........#
+#.........#
+#..........#
+#......######
+#...#..#
+#..##...#
+#.#  #..#
+##   #...#
+#     #..#
+      #...#
+       #.##
+       ##""".split("\n")
 PRESSES = ("click", "double", "drag", "scroll")
 
 
@@ -137,8 +157,16 @@ def cleartext_remote(url: str) -> bool:
     return parts.scheme == "ws" and not is_loopback(parts.hostname)
 
 
-def lit_bbox(img: Image.Image) -> tuple[int, int, int, int] | None:
-    return img.convert("L").point(lambda v: 255 if v > LIT else 0).getbbox()
+def lit_bbox(img: Picture) -> tuple[int, int, int, int] | None:
+    return bounds(img.gray().pixels > LIT)
+
+
+def draw_pointer(img: Picture, x: int, y: int) -> None:
+    """Draw CURSOR with its tip at (x, y); parts outside are left out."""
+    for dy, row in enumerate(CURSOR):
+        for dx, mark in enumerate(row):
+            if mark != " " and 0 <= x + dx < img.width and 0 <= y + dy < img.height:
+                img.pixels[y + dy, x + dx] = 0 if mark == "#" else 255
 
 
 @dataclass
@@ -198,23 +226,18 @@ class DexterPointer:
         self._connect = connect
 
     # ------------------------------------------------------------ frames
-    def _source(self, frame) -> Image.Image:
+    def _source(self, frame) -> Picture:
         """Decode one ring frame after the guard passed it."""
         if self.guard is not None:
             self.guard(frame.jpeg)
-        with Image.open(BytesIO(frame.jpeg), formats=["JPEG"]) as im:
-            im.load()
-            return im.convert("RGB")
+        return Picture.from_jpeg(frame.jpeg)
 
-    def _encode(self, img: Image.Image, capture: Rect, cursor: tuple[int, int] | None) -> bytes:
+    def _encode(self, img: Picture, capture: Rect, cursor: tuple[int, int] | None) -> bytes:
         crop = img.crop((capture.x, capture.y, capture.x + capture.w, capture.y + capture.h))
         if self.draw_cursor and cursor is not None:
             cx, cy = cursor[0] - capture.x, cursor[1] - capture.y
-            pts = [(cx + dx, cy + dy) for dx, dy in CURSOR]
-            ImageDraw.Draw(crop).polygon(pts, fill=(255, 255, 255), outline=(0, 0, 0))
-        buf = BytesIO()
-        crop.save(buf, "JPEG", quality=JPEG_QUALITY)
-        return buf.getvalue()
+            draw_pointer(crop, cx, cy)
+        return crop.jpeg(JPEG_QUALITY)
 
     # ------------------------------------------------------------ socket
     async def _open(self):

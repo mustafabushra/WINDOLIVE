@@ -172,6 +172,8 @@ class FastSession:
                 return self._run_plan(said, pick, mode, decider, user, False)
             return self.start_reply(text, pick, user=user)
         if (back := self._fast_undo(text)) is not None:
+            if isinstance(back, str):
+                return self.start_reply(text, back, user=user)
             return self._run_plan(said, back, mode, decider, user, False)
         if taught := fast.teach.parse(text):
             return self._teach(text, *taught, user=user)
@@ -206,6 +208,8 @@ class FastSession:
         if plan is None:
             log(f"fast command: none ({why})")
             return None
+        if any(line.startswith("numbers ") for line in plan.lines) and not self.can_number():
+            return None
         return self._run_plan(said, plan, mode, decider, user, learn)
 
     def _run_plan(self, text, plan, mode, decider, user, learn):
@@ -214,10 +218,18 @@ class FastSession:
         return self.start_fast(text, plan, mode, decider, user=user, learn=learn)
 
     def _fast_undo(self, text):
-        """The plan that takes the last fast command back, when asked to."""
+        """The plan that takes the last fast command back, when asked to: or
+        what to say when taking it back would delete something."""
         if self.fast_done is None:
             return None
         t, lines = self.fast_done
+        if (name := fast.undo.new_folder(lines)) and fast.undo.asked(text, self.clock.now() - t):
+            return (
+                f"آخر شي سويته هو مجلد «{name}». التراجع عنه يعني أحذفه، فاحذفه أنت لو ما تبيه."
+                if arabic(text)
+                else f"The last thing I did was make the folder “{name}”. Taking that back means deleting it, "
+                "so delete it yourself if you do not want it."
+            )
         if not fast.undo.asked(text, self.clock.now() - t) or (back := fast.undo.reverse(lines)) is None:
             return None
         return fast.Plan(
@@ -278,11 +290,53 @@ class FastSession:
         self.tasks.note(q, t.id)
         return q
 
+    # --------------------------------------------------- what was not done
+    def note_not_done(self, t, b) -> None:
+        """The steps of this job that were refused and never worked later:
+        the voice model is told, so it does not say they were done."""
+        worked = {e.removesuffix(" (ok)") for e in b.confirmed if e.endswith(" (ok)")}
+        ar = arabic(t.title)
+        left = [fast.speak.step(c, ar) for c in b.refusals if c.raw not in worked]
+        self.not_done[t.id] = list(dict.fromkeys(left))[:4]
+        while len(self.not_done) > 32:
+            self.not_done.pop(next(iter(self.not_done)))
+
+    # ------------------------------------------------------ running the lines
+    def can_number(self) -> bool:
+        return "ax.query" in self.capabilities and not self.local
+
+    async def run_lines(self, b, lines, ar) -> int:
+        """Run a command's lines in order, up to the first that does not
+        work. `numbers show` and `numbers hide` are done here, the others by
+        the client. How many worked."""
+        done = 0
+        while done < len(lines):
+            line = lines[done]
+            if line in (fast.NUMBERS, fast.NO_NUMBERS):
+                show = line == fast.NUMBERS
+                await self.emit("say", text=await (self._show_numbers(ar) if show else self._hide_numbers(ar)))
+                done += 1
+                continue
+            batch = []
+            for line in lines[done:]:
+                if line in (fast.NUMBERS, fast.NO_NUMBERS):
+                    break
+                batch.append(line)
+            before = len(b.timings)
+            await b.raw(batch)
+            for m in b.timings[before:]:
+                if m.extra.get("error") or m.extra.get("verdict") == "deny":
+                    return done
+                done += 1
+            if len(b.timings) - before < len(batch):
+                return done  # stopped on the way
+        return done
+
     # -------------------------------------------- numbers on the buttons
     def _numbers_start(self, text):
         """A reply to give (words, or a job that finds them), a Plan that
         presses the number said, or None when `text` is about neither."""
-        if "ax.query" not in self.capabilities or self.local:
+        if not self.can_number():
             return None
         ar = arabic(text)
         if fast.numbers.asked(text):
@@ -394,12 +448,11 @@ class FastSession:
         await self.label("Listening")
 
     # ---------------------------------------------------- when a line failed
-    async def fast_failed(self, t, b, run, lines, error):
-        """A line of a fast task was refused with `error`: "asked" after a
+    async def fast_failed(self, t, b, run, lines, at, error):
+        """Line `at` of a fast task was refused with `error`: "asked" after a
         question, "ran" when another way worked, "planner" when the planner
         should take the task, or None (tell the user)."""
         code = str(error).split(":")[0].strip()
-        at = len(b.timings) - 1
         failed, rest = lines[at], lines[at + 1 :]
         choice = fast.choices.parse(error, failed, rest, text=run.text, t=self.clock.now())
         if choice is not None:
@@ -412,6 +465,7 @@ class FastSession:
             again = self.brain(model=NoModel())  # the refusal ended this one's turn
             await again.raw(list(fallback))
             b.confirmed[:] = again.confirmed
+            b.refused = again.refused
             if any(m.extra.get("verdict") == "deny" for m in again.timings):
                 return None
             bad = next((m.extra["error"] for m in again.timings if m.extra.get("error")), None)
@@ -422,6 +476,16 @@ class FastSession:
                 await self.emit("say", text=self.ask_choice(t, choice))
                 return "asked"
             code = str(bad).split(":")[0].strip()
+        if code == "files_undo" and run.plan.id == "undo":
+            # Asked for in words, over the user's files: the gate asks first,
+            # with what it may take back (safety/plain.py).
+            from .session import NoModel
+
+            again = self.brain(model=NoModel())
+            await again.raw(["window undo_files"])
+            b.confirmed[:] = again.confirmed
+            b.refused = again.refused
+            return "ran" if again.refused is None else None
         return "planner" if code in NOT_THERE and self.planner_ready() else None
 
     def planner_ready(self) -> bool:

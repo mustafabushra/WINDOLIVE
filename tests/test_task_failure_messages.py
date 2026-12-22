@@ -25,7 +25,10 @@ def finish(result=None, raises=None, monkeypatch=None):
             return result
 
         try:
-            await session.plan(SimpleNamespace(run=fake_run, cfg=SimpleNamespace(guide=False), said=[]), task)
+            await session.plan(
+                SimpleNamespace(run=fake_run, cfg=SimpleNamespace(guide=False), said=[], confirmed=[], refusals=[]),
+                task,
+            )
             errors = [c.kwargs for c in session.emit.await_args_list if c.args == ("error",)]
             return errors, session.tasks.notes(task.id), session.describe(session.tasks.get(task.id))["state"]
         finally:

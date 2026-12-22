@@ -16,7 +16,8 @@ raise the score.
 from __future__ import annotations
 
 DL = 'open "Downloads"'
-W = "wait 400"
+W = "wait 400"  # after a window opened
+N = "wait 60"
 CHROME = 'open "Chrome profile ?"'
 UP, DOWN = ("press volumeup",) * 5, ("press volumedown",) * 5
 
@@ -202,9 +203,9 @@ EXPECTED: list[tuple[tuple[str, ...], dict[str, list[str]]]] = [
     # ------------------------------------------------- several in one sentence
     ((DL, W, 'window minimize "Downloads"'), {"sa": ["افتح التنزيلات وصغرها", "افتح التنزيلات وبعدين صغرها"], "eg": ["افتح التحميلات وصغرها"], "lv": [], "ms": ["افتح التنزيلات ثم صغّرها"], "en": ["open downloads and minimize it"]}),
     ((CHROME, W, 'open "Word"'), {"sa": ["افتح كروم والوورد", "افتح كروم وافتح الوورد"], "eg": ["افتح كروم وبعدين الوورد"], "lv": ["افتحلي كروم والوورد"], "ms": ["افتح كروم ثم افتح وورد"], "en": ["open chrome and word", "open chrome and then open word"]}),
-    (('window close "Chrome"', W, 'open "Word"'), {"sa": ["سكر كروم وافتح الوورد"], "eg": ["اقفل كروم وافتح الوورد"], "lv": ["سكر الكروم وافتح الوورد"], "ms": ["أغلق كروم ثم افتح وورد"], "en": ["close chrome and open word"]}),
+    (('window close "Chrome"', N, 'open "Word"'), {"sa": ["سكر كروم وافتح الوورد"], "eg": ["اقفل كروم وافتح الوورد"], "lv": ["سكر الكروم وافتح الوورد"], "ms": ["أغلق كروم ثم افتح وورد"], "en": ["close chrome and open word"]}),
     (('open "Word"', W, 'window maximize "Word"'), {"sa": ["افتح الوورد وكبره"], "eg": ["افتح الوورد وكبره"], "lv": [], "ms": ["افتح وورد وكبّره"], "en": ["open word and maximize it"]}),
-    ((*UP, W, 'open "Spotify"'), {"sa": ["ارفع الصوت وافتح سبوتيفاي"], "eg": [], "lv": [], "ms": [], "en": ["turn up the volume and open spotify"]}),
+    ((*UP, N, 'open "Spotify"'), {"sa": ["ارفع الصوت وافتح سبوتيفاي"], "eg": [], "lv": [], "ms": [], "en": ["turn up the volume and open spotify"]}),
 ]  # fmt: skip
 
 # A second batch, written after the first and before the matcher was changed
@@ -220,7 +221,18 @@ SECOND: list[tuple[tuple[str, ...], list[str]]] = [
     (('window minimize "browser"',), ["صغر المتصفح"]),
     (('window maximize "browser"',), ["كبر المتصفح"]),
     (('window close "Calculator"',), ["سكر الحاسبة"]),
-    (('window close "Notepad"',), ["اقفل النوت باد"]),
+    (('window close "Notepad"',), ["اقفل النوت باد", "قم بإغلاق المفكرة"]),
+    # the live test of 0.9.7 on the user's own PC
+    (('open "Notepad"',), ["قم بفتح المفكرة", "افتح مفكرة النظام", "افتح المفكرة حق ويندوز"]),
+    (('open "Notepad++"',), ["افتح نوت باد بلس بلس", "open notepad++"]),
+    (
+        (
+            *DOWN,
+            N,
+            'open "https://www.youtube.com/results?search_query=%D9%85%D8%B4%D8%A7%D8%B1%D9%8A+%D8%A7%D9%84%D8%B9%D9%81%D8%A7%D8%B3%D9%8A"',
+        ),
+        ["وطي الصوت وبعدها افتح يوتيوب على فيديو مشاري العفاسي", "وطي الصوت وافتح يوتيوب على مشاري العفاسي"],
+    ),
     (('open "Chrome profile ?"',), ["عايز افتح كروم", "open up chrome"]),
     (('open "Excel"',), ["ممكن تفتحلي الاكسل"]),
     (('open "Photoshop"',), ["افتح لي برنامج الفوتوشوب"]),
@@ -230,9 +242,9 @@ SECOND: list[tuple[tuple[str, ...], list[str]]] = [
     (('open "Documents"', "wait 400", 'window sort_name "Documents"'), ["رتب المستندات بالاسم"]),
     (('open "Documents"', "wait 400", 'window sort_size "Documents"'), ["افتح المستندات ورتبها بالحجم"]),
     (('open "Calculator"', "wait 400", 'window right "Calculator"'), ["افتح الحاسبة وحطها يمين"]),
-    (('window close "Word"', "wait 400", 'window close "Excel"'), ["سكر الوورد والاكسل"]),
+    (('window close "Word"', "wait 60", 'window close "Excel"'), ["سكر الوورد والاكسل"]),
     (('window close "Spotify"',), ["close spotify"]),
-    (('window minimize "Spotify"', "wait 400", 'open "Word"'), ["minimize spotify and open word"]),
+    (('window minimize "Spotify"', "wait 60", 'open "Word"'), ["minimize spotify and open word"]),
     (('open "Edge profile ?"',), ["open edge"]),
     (('open "Calculator"',), ["bring up the calculator"]),
     (('window front "Chrome"',), ["go back to chrome", "رجع كروم"]),
@@ -245,7 +257,7 @@ SECOND: list[tuple[tuple[str, ...], list[str]]] = [
     (("press volumeup", "press volumedown"), ["كنسل الكتم"]),
     (  # the live test of 0.9.6 on the user's own PC
         ("press volumeup",) * 5
-        + ("wait 400", "press cmd+printscreen", "wait 400", DL, "wait 400", 'window minimize "Downloads"'),
+        + ("wait 60", "press cmd+printscreen", "wait 60", DL, "wait 400", 'window minimize "Downloads"'),
         ["ارفع الصوت، وخذ لقطة شاشة، وافتح التنزيلات ثم صغره", "ارفع الصوت,وخذ لقطة شاشة وافتح التنزيلات وصغرها"],
     ),
     (("press cmd+shift+s",), ["قص جزء من الشاشة", "snip part of the screen"]),

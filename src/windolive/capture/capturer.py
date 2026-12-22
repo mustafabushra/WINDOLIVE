@@ -6,9 +6,8 @@ import threading
 import time
 from typing import Callable
 
-from PIL import Image
-
 from ..clock import SessionClock
+from ..picture import Picture
 from ..types import DisplayGeometry, Frame
 from .gate import ChangeGate, encode_jpeg
 from .ring import FrameRing
@@ -50,7 +49,7 @@ class Capturer:
     def capture_once(self) -> Frame | None:
         t = self.clock.now()
         t0 = time.monotonic()
-        img: Image.Image = self.backend.grab(self.display, self.max_edge)
+        img: Picture = self.backend.grab(self.display, self.max_edge)
         t1 = time.monotonic()
         self.stats["grabs"] += 1
         self.stats["grab_ms"] = round((t1 - t0) * 1000, 1)

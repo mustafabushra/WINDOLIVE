@@ -5,11 +5,10 @@ import asyncio
 import base64
 import json
 import math
-from io import BytesIO
 from unittest.mock import AsyncMock, Mock
 
 import pytest
-from PIL import Image
+import pictures
 
 from windolive.config import Config
 from windolive.elements import ElementStore
@@ -47,9 +46,7 @@ def silence(seconds, rate=24000):
 
 
 def jpeg(w=1280, h=831):
-    b = BytesIO()
-    Image.new("RGB", (w, h), "black").save(b, "JPEG")
-    return b.getvalue()
+    return pictures.jpeg((w, h), "black")
 
 
 def test_match_ax_targets_and_ordinals():
@@ -239,15 +236,13 @@ def test_openai_crops_keep_a_full_screen_in_context(limit, expected):
     from windolive.live.agent import LiveAgent
 
     # F = full screen, C = crop. Two small changes, a new screen, then a small change.
-    screen = Image.new("RGB", (320, 160))
+    screen = pictures.plain((320, 160))
     frames = []
     boxes = [None, (16, 16, 48, 48), (256, 96, 288, 128), (0, 0, 320, 160), (80, 64, 112, 96)]
     for seq, box in enumerate(boxes, 1):
         if box:
-            screen.paste("black" if seq == 5 else "white", box)
-        buf = BytesIO()
-        screen.save(buf, "JPEG")
-        frames.append(Frame(buf.getvalue(), *screen.size, t=float(seq), seq=seq))
+            pictures.paint(screen, box, "black" if seq == 5 else "white")
+        frames.append(Frame(screen.jpeg(75), *screen.size, t=float(seq), seq=seq))
 
     async def run():
         session = Mock()
@@ -1090,7 +1085,9 @@ def test_live_stop_tool_cancels_delegated_job_and_allows_followup():
                 # Dispatch through Live so the stop call itself is in the set of active tools.
                 await s.live._on_event(LiveEvent("tool_call", call_id="stop", name="task", args={"op": "stop"}))
                 await asyncio.gather(*s.live.tasks, return_exceptions=True)
-                assert s.live.backend.results == [("task", {"ok": True})], s.live.backend.results
+                [(tool, told)] = s.live.backend.results
+                # The voice model must not call the stopped job done.
+                assert tool == "task" and told["ok"] and "NOT finished" in told["note"], told
                 assert s.job.cancelled() and not s.pending and not s.stopping
                 assert (await s.call("task_status", id=task["task_id"]))["state"] == "stopped"
 

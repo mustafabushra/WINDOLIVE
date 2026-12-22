@@ -14,9 +14,8 @@ interrupting the turn (like a drawing the client could not show).
 """
 
 import asyncio
-from io import BytesIO
 
-from PIL import Image
+import pictures
 
 from windolive.commands import parse_line
 from windolive.providers.fake import FakeProvider
@@ -27,9 +26,7 @@ from test_server import ack, client, send, until
 
 
 def jpeg(color: str) -> bytes:
-    buf = BytesIO()
-    Image.new("RGB", (400, 300), color).save(buf, "JPEG")
-    return buf.getvalue()
+    return pictures.jpeg((400, 300), color)
 
 
 def test_a_changed_screen_does_not_make_inspect_stale():

@@ -85,7 +85,7 @@ def play(monkeypatch, script, errors=None, planner=None, **cfg):
 
             async def stream(self, messages, **kw):
                 built.append(messages)
-                yield planner
+                yield planner if isinstance(planner, str) else planner[min(len(built), len(planner)) - 1]
 
         monkeypatch.setattr("windolive.server.session.get_provider", lambda *a, **k: Planner())
         monkeypatch.setenv("OPENAI_API_KEY", "test-key")
@@ -255,7 +255,7 @@ def test_what_already_ran_is_told_to_the_planner(monkeypatch):
 def test_with_no_key_a_missing_app_is_said_plainly(monkeypatch):
     async def script(pc):
         assert await pc.ask("افتح كشكول") == ['open "كشكول"']
-        assert "no app or folder by that name" in pc.problems[-1]
+        assert pc.problems[-1] == "ما تم فتح «كشكول»: ما لقيت برنامج أو مجلد بهذا الاسم."
 
     play(monkeypatch, script, {'open "كشكول"': "open_not_found: x"})
 

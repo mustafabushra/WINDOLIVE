@@ -25,6 +25,7 @@ pub mod background;
 pub mod bar;
 pub mod brain;
 pub mod cmdlog;
+pub mod cue;
 pub mod frame;
 pub mod hooks;
 pub mod i18n;

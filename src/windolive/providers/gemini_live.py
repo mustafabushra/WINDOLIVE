@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import re
 import ssl
 import time
 from dataclasses import dataclass, field
@@ -179,6 +180,22 @@ def build_setup_message(
     return {"setup": setup}
 
 
+REVIVE_DELAYS_S = (0.0, 0.5, 1.5, 3.0, 6.0)
+MAX_REVIVALS_A_MINUTE = 5
+_LIMITED = re.compile(r"quota|RESOURCE_EXHAUSTED|billing|HTTP 429|API.?key|UNAUTHENTICATED|HTTP 40[13]", re.IGNORECASE)
+_FATAL = re.compile(r"INVALID_ARGUMENT|PERMISSION_DENIED|NOT_FOUND|HTTP 40[04]|code=100[78]", re.IGNORECASE)
+
+
+def limited(why: str) -> bool:
+    """Over its limit, or the key is the problem: trying again cannot help."""
+    return bool(_LIMITED.search(why or ""))
+
+
+def fatal(why: str) -> bool:
+    """The server refused this very session, rather than the line dropping."""
+    return limited(why) or bool(_FATAL.search(why or ""))
+
+
 @dataclass
 class LiveSessionState:
     """Observable session state for resumption, GoAway, and barge-in tracking."""
@@ -244,6 +261,10 @@ class GeminiLiveSession:
         self._last_frame_at: float | None = None
         self._cancel_event = asyncio.Event()
         self._closed = False
+        self._revived: list[float] = []  # when the socket had to be opened again
+        self._last_error = ""  # why the last new socket could not be opened
+        self._ended = False  # close() was called: never connect again
+        self._reviving = False  # the socket dropped and a new one is being opened
         self.last_send_at: float | None = None
 
     async def __aenter__(self) -> GeminiLiveSession:
@@ -281,7 +302,7 @@ class GeminiLiveSession:
             await self._await_setup_complete()
         except BaseException:
             # A socket that never finished setup is closed, not left in self._ws.
-            await self.close()
+            await self._drop_socket()
             raise
 
     def _ws_closed_error(self, exc: ConnectionClosed) -> ProviderError:
@@ -315,6 +336,10 @@ class GeminiLiveSession:
                 return
 
     async def close(self) -> None:
+        self._ended = True
+        await self._drop_socket()
+
+    async def _drop_socket(self) -> None:
         self._closed = True
         cm = self._ws_cm
         self._ws_cm = None
@@ -333,18 +358,18 @@ class GeminiLiveSession:
             return False
         if not self.state.valid_handle(self._clock()):
             return False
-        await self.close()
+        await self._drop_socket()
         self.state.reconnect_count += 1
         self.state.go_away_received = False
         await self.connect(timing=timing)
         return True
 
     async def _send_json(self, payload: dict[str, Any]) -> None:
-        if self._ws is None and not self._closed:
+        if self._ws is None and (self._reviving or not self._closed):
             # A socket rotation (goAway or drop) is in progress: wait for it.
-            for _ in range(50):
+            for _ in range(200 if self._reviving else 50):
                 await asyncio.sleep(0.1)
-                if self._ws is not None or self._closed:
+                if self._ws is not None or self._ended or (self._closed and not self._reviving):
                     break
         if self._ws is None:
             raise ProviderError("Gemini Live WebSocket is not connected")
@@ -365,7 +390,7 @@ class GeminiLiveSession:
         """
         while True:
             if self.state.go_away_received and self.state.valid_handle(self._clock()):
-                if not await self._rotate():
+                if not await self._rotate() and not (not fatal(self._last_error) and await self._revive()):
                     raise ProviderError("Gemini Live WebSocket rotation failed")
             ws = self._ws
             if ws is None:
@@ -373,12 +398,37 @@ class GeminiLiveSession:
             try:
                 raw = await ws.recv()
             except ConnectionClosed as exc:
-                if not self._closed and self.state.valid_handle(self._clock()) and await self._rotate():
+                if not self._ended and not limited(str(self._ws_closed_error(exc))) and await self._revive():
                     continue
                 raise self._ws_closed_error(exc) from exc
             msg = _decode_ws_message(raw)
             self._handle_control_fields(msg)
             return msg
+
+    async def _revive(self) -> bool:
+        """The socket dropped (a network change, a server restart): open a new
+        one, a few times over some seconds. The conversation goes on from the
+        resumption handle, or starts afresh when there is none."""
+        now = self._clock()
+        self._revived = [t for t in self._revived if now - t < 60.0]
+        if len(self._revived) >= MAX_REVIVALS_A_MINUTE:
+            return False  # it opens and drops at once: the server does not want it
+        self._revived.append(now)
+        self._reviving = True
+        try:
+            for delay in REVIVE_DELAYS_S:
+                await asyncio.sleep(delay)
+                if self._ended:
+                    return False
+                if await self._rotate():
+                    return True
+                if fatal(self._last_error):
+                    if not self.state.resumption_handle or limited(self._last_error):
+                        return False
+                    self.state.resumption_handle = None  # an old handle: a fresh session instead
+            return False
+        finally:
+            self._reviving = False
 
     async def _rotate(self) -> bool:
         """Open a new socket with the resumption handle (no reconnect budget)."""
@@ -394,7 +444,11 @@ class GeminiLiveSession:
         self.state.go_away_received = False
         try:
             await self.connect()
-        except Exception:
+        except Exception as exc:
+            self._last_error = f"{type(exc).__name__}: {exc}"
+            return False
+        if self._ended:  # closed while the new socket was opening
+            await self._drop_socket()
             return False
         return True
 
@@ -402,6 +456,8 @@ class GeminiLiveSession:
         """Send one raw 16-bit little-endian mono PCM audio chunk."""
         if not pcm_chunk:
             return
+        if self._reviving:
+            return  # said into a dead line: late audio would only confuse
         rate = sample_rate or self.config.audio_sample_rate
         self.state.audio_bytes_sent += len(pcm_chunk)
         await self._send_json(
@@ -425,6 +481,8 @@ class GeminiLiveSession:
         Returns True if the frame was sent, False if dropped due to rate cap.
         When `wait=True`, sleeps until the next 1 fps slot instead of dropping.
         """
+        if self._reviving:
+            return False
         min_interval = self.config.clamped_min_frame_interval()
         now = self._clock()
         if self._last_frame_at is not None:

@@ -71,6 +71,9 @@ pub trait Input {
     fn window(&mut self, _action: &str, _name: &str) -> Result<&'static str, String> {
         Err("bad_command: this client cannot change windows yet".into())
     }
+    /// Whether `open` and `window` may move the pointer to show the person
+    /// where it happens: only when the agent has the screen (Drive mode).
+    fn may_point(&mut self, _may: bool) {}
     /// Draw `marks` over the screen, added to what is drawn already; empty
     /// takes every mark away. A picture for the person: it never takes a
     /// click or the focus, and it is not in the frames the brain gets.

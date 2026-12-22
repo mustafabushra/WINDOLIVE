@@ -39,6 +39,14 @@ SHOULD = [
     ("can you show me the desktop", "desktop"),
     # ------------------------------------------------ volume
     ("ارفع الصوت", "volume_up"),
+    ("علي سطوع الشاشة", "brighter"),
+    ("زوّد الإضاءة", "brighter"),
+    ("ارفع السطوع شوي", "brighter"),
+    ("make the screen brighter", "brighter"),
+    ("خفّف السطوع", "dimmer"),
+    ("وطّي سطوع الشاشة شوية", "dimmer"),
+    ("نزّل الإضاءة", "dimmer"),
+    ("dim the screen", "dimmer"),
     ("علّي الصوت شوي", "volume_up"),  # Gulf
     ("علي الصوت شوية", "volume_up"),  # Egyptian spelling
     ("زوّد الصوت", "volume_up"),

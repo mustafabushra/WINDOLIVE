@@ -6,11 +6,10 @@ rate at rest, and never a held frame. The resolver wakes on a changed frame.
 """
 
 import asyncio
-from io import BytesIO
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
-from PIL import Image
+import pictures
 
 from windolive.capture.ring import FrameRing
 from windolive.live import Resolver
@@ -24,9 +23,7 @@ real_sleep = asyncio.sleep
 
 
 def screen(i: int) -> bytes:
-    buf = BytesIO()
-    Image.new("RGB", (64, 40), "white" if i % 2 else "black").save(buf, "JPEG")
-    return buf.getvalue()
+    return pictures.jpeg((64, 40), "white" if i % 2 else "black")
 
 
 class Done(Exception):

@@ -270,7 +270,7 @@ and `windolive-windows` both work by name in a new terminal (public #1105).
   install check on the installed copy, import these modules and fail if they
   do not load.
 - **Still unsigned:** the client and the compiled parts of some dependency
-  wheels (cffi, cryptography, msgpack, pillow, pydantic-core, pywin32,
+  wheels (cffi, cryptography, msgpack, simplejpeg, pydantic-core, pywin32,
   rpds-py, websockets). The build prints them; Smart App Control judges those
   by reputation.
 - **Isolated brain:** `windolive-brain.cmd` runs `python.exe -I -B`, so user

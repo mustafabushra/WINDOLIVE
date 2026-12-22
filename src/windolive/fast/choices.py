@@ -19,6 +19,7 @@ from .matcher import clean, split
 from .text import fold, is_arabic, near, stem
 
 ANSWER_S = 120.0  # an answer this long after the question is a new request
+SAID_NAMES = 4  # a longer list is not read out to its end
 CODES = ("choose_app", "choose_profile", "choose_window")
 
 
@@ -56,7 +57,12 @@ def parse(error: str, line: str, rest=(), text: str = "", t: float = 0.0) -> Cho
 def question(c: Choice) -> str:
     """What the user is asked, in the language they used."""
     arabic = any(is_arabic(w) for w in split(c.text).written)
-    names = ("، " if arabic else ", ").join(f"{i}) {o}" for i, o in enumerate(c.options, 1))
+    # Eight profile names take a voice 17 seconds to read: the first ones are
+    # said, and an answer may still be any of them (`answer`).
+    said = c.options if len(c.options) <= SAID_NAMES + 1 else c.options[:SAID_NAMES]
+    names = ("، " if arabic else ", ").join(f"{i}) {o}" for i, o in enumerate(said, 1))
+    if left := len(c.options) - len(said):
+        names += f"، و{left} غيرها. قل الاسم أو الرقم." if arabic else f", and {left} more. Say the name or number."
     if arabic:
         what = {
             "profile": f"أي بروفايل تبغى في {c.browser or 'المتصفح'}؟",

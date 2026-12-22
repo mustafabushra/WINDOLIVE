@@ -1862,6 +1862,11 @@ def risk_answer(answers, name: str) -> Answer | None:
     return None
 
 
+# Ctrl+Z in File Explorer: the last move, copy, rename or delete there, which
+# may be the user's own from hours ago.
+UNDOES_FILES = "undoes the last change to files"
+
+
 def window_closes(cmd: Command) -> str | None:
     """The close reason of `window close "Name"`, None for any other line."""
     if cmd.verb != "window" or cmd.args.get("action") != "close":
@@ -1890,6 +1895,9 @@ class SafetyGate:
     ):
         self.fast_path = fast_path
         self.ask_unknown_focus = ask_unknown_focus
+        # The next Return goes to a browser's address bar (server/dispatch.py):
+        # it opens a page or searches, and sends nothing to anybody.
+        self.address_line = False
         # The client's OS (session.create); None: the brain's own OS.
         self.platform = resolve_platform(platform)
         self.decider = decider
@@ -2015,6 +2023,8 @@ class SafetyGate:
     def rule_check(self, cmd: Command, held: Iterable[str] = ()) -> Verdict | None:
         if why := window_closes(cmd):
             return Verdict("confirm", why)
+        if cmd.verb == "window" and cmd.args.get("action") == "undo_files":
+            return Verdict("confirm", UNDOES_FILES)
         if cmd.verb in TEXT_VERBS:
             text = cmd.args["text"]
             v = self.text_rules(text)
@@ -2247,7 +2257,9 @@ class SafetyGate:
             # Off ("ask only before risky steps"), Return still asks after
             # text was typed into a field nobody named: that is how a
             # misheard request ends up sent in whatever chat had focus.
-            sends_typed = presses_return(cmd) and (bool(self.typed_line.strip()) or self.typed_overflow)
+            sends_typed = (
+                presses_return(cmd) and (bool(self.typed_line.strip()) or self.typed_overflow) and not self.address_line
+            )
             unknown = self.ask_unknown_focus or sends_typed
             if unknown and not floor and presses_focus(cmd) and not command_element(cmd) and not targets and not under:
                 floor = "the focused element is unknown"

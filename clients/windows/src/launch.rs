@@ -7,6 +7,8 @@
 //! Start menu, and a few built-in apps by their System32 name. Never a path,
 //! a script, a command line or a shell: `open` cannot run arbitrary code.
 
+use windolive_client_core::plan::PlannedEvent;
+
 use crate::names::{Pick, choose, normalize, pick, same, score};
 
 /// What `open` will do.
@@ -244,7 +246,12 @@ const WEB_ONLY: [(&[&str], &str); 4] = [
 ];
 
 /// Spoken or common names for apps whose shortcut is named differently.
-const ALIASES: [(&str, &str); 10] = [
+const ALIASES: [(&str, &str); 14] = [
+    // As speech recognition writes "كلاود كود".
+    ("cloud code", "claude code"),
+    ("cloudcode", "claude code"),
+    ("cloudcodes", "claude code"),
+    ("cloud codes", "claude code"),
     ("vs code", "visual studio code"),
     ("vscode", "visual studio code"),
     ("edge", "microsoft edge"),
@@ -303,6 +310,51 @@ pub fn file_search(target: &str) -> Option<(Option<KnownFolder>, &str)> {
     (!words.is_empty() && words.chars().count() <= 200 && !words.chars().any(char::is_control)).then_some((at, words))
 }
 
+/// `Desktop new folder Trip`: where, and the new folder's name. None when
+/// `target` is about something else; an error when Windows takes no such name.
+pub fn new_folder(target: &str) -> Option<Result<(KnownFolder, &str), String>> {
+    let (place, name) = target.split_once(" new folder ")?;
+    let at = folder(&normalize(place))?;
+    let name = name.trim();
+    let stem = name.split('.').next().unwrap_or("").trim().to_ascii_uppercase();
+    let device = ["CON", "PRN", "AUX", "NUL"].contains(&stem.as_str())
+        || (stem.len() == 4
+            && (stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.as_bytes()[3].is_ascii_digit());
+    let bad = name.is_empty()
+        || name.chars().count() > 100
+        || name.ends_with('.')
+        || device
+        || name
+            .chars()
+            .any(|c| c.is_control() || r#"\/:*?"<>|"#.contains(c) || ('\u{202a}'..='\u{202e}').contains(&c));
+    Some(if bad {
+        Err(format!("folder_name: Windows takes no folder named {name:?}"))
+    } else {
+        Ok((at, name))
+    })
+}
+
+/// Do `events` press Ctrl+Z or Ctrl+Y? In File Explorer that takes back (or
+/// does again) the last move, copy, rename or delete of the user's files,
+/// which may be from hours ago.
+pub fn undoes(events: &[PlannedEvent], held: &[String]) -> bool {
+    let mut down: Vec<&str> = held.iter().map(String::as_str).collect();
+    for e in events {
+        match e {
+            PlannedEvent::KeyDown { key } => {
+                down.push(key);
+                if ["z", "y"].iter().any(|k| down.contains(k)) && ["control", "ctrl"].iter().any(|k| down.contains(k)) {
+                    return true;
+                }
+            }
+            PlannedEvent::KeyUp { key } => down.retain(|k| k != key),
+            _ => {}
+        }
+    }
+    false
+}
+
 /// File Explorer's own link for a search in `path`. Everything but letters
 /// and digits is encoded, so the words can add nothing to the link.
 pub fn search_link(path: &str, words: &str) -> String {
@@ -359,6 +411,42 @@ pub fn resolve(target: &str, running: &[(String, String)], shortcuts: &[String])
     resolve_with(target, running, shortcuts, &|_| false)
 }
 
+/// What needs no look at the installed apps or the open windows: a link, a
+/// page of Settings, a folder, and every refusal. None: an app's name.
+pub fn direct(target: &str) -> Option<Result<Launch, String>> {
+    let target = target.trim();
+    if target.is_empty() || target.chars().count() > MAX_OPEN_CHARS {
+        return Some(Err("bad_command: open needs an app, folder or link".into()));
+    }
+    if let Some(l) = link(target) {
+        return Some(l);
+    }
+    if target.contains(['\\', '/', ':', '%', '&', '|', '<', '>', '^']) {
+        return Some(Err(
+            "bad_command: open takes an app or folder name or a link, not a path or command".into(),
+        ));
+    }
+    let want = normalize(target);
+    if want == "settings" || want == "windows settings" {
+        return Some(Ok(Launch::Link("ms-settings:".into())));
+    }
+    if let Some((_, page)) = SETTINGS_PAGES.iter().find(|(names, _)| names.contains(&want.as_str())) {
+        return Some(Ok(Launch::Link((*page).into())));
+    }
+    if REFUSED.contains(&want.as_str()) || risky(&want) {
+        return Some(Err(format!(
+            "denied: Windolive does not open {target} (shells and script hosts)"
+        )));
+    }
+    if let Some(f) = folder(&want) {
+        return Some(Ok(Launch::Folder(f)));
+    }
+    if let Some((_, place)) = PLACES.iter().find(|(names, _)| names.contains(&want.as_str())) {
+        return Some(Ok(Launch::Link((*place).into())));
+    }
+    None
+}
+
 /// `resolve`, also knowing which link schemes Windows has an app for
 /// (`registered("whatsapp")`): a Store app opens through its own scheme, an
 /// app that is not installed through its website (STORE_APPS, WEB_ONLY).
@@ -368,34 +456,11 @@ pub fn resolve_with(
     shortcuts: &[String],
     registered: &dyn Fn(&str) -> bool,
 ) -> Result<Launch, String> {
+    if let Some(found) = direct(target) {
+        return found;
+    }
     let target = target.trim();
-    if target.is_empty() || target.chars().count() > MAX_OPEN_CHARS {
-        return Err("bad_command: open needs an app, folder or link".into());
-    }
-    if let Some(l) = link(target) {
-        return l;
-    }
-    if target.contains(['\\', '/', ':', '%', '&', '|', '<', '>', '^']) {
-        return Err("bad_command: open takes an app or folder name or a link, not a path or command".into());
-    }
     let want = normalize(target);
-    if want == "settings" || want == "windows settings" {
-        return Ok(Launch::Link("ms-settings:".into()));
-    }
-    if let Some((_, page)) = SETTINGS_PAGES.iter().find(|(names, _)| names.contains(&want.as_str())) {
-        return Ok(Launch::Link((*page).into()));
-    }
-    if REFUSED.contains(&want.as_str()) || risky(&want) {
-        return Err(format!(
-            "denied: Windolive does not open {target} (shells and script hosts)"
-        ));
-    }
-    if let Some(f) = folder(&want) {
-        return Ok(Launch::Folder(f));
-    }
-    if let Some((_, place)) = PLACES.iter().find(|(names, _)| names.contains(&want.as_str())) {
-        return Ok(Launch::Link((*place).into()));
-    }
     let want = ALIASES
         .iter()
         .find(|(a, _)| *a == want)
@@ -412,6 +477,13 @@ pub fn resolve_with(
         } else {
             Ok(Launch::Switch(i))
         };
+    }
+    // Windows' own app, before an installed one whose name only starts the
+    // same ("Paint" with Paint 3D).
+    if let Some((_, exe)) = SYSTEM_APPS.iter().find(|(names, _)| names.contains(&want.as_str()))
+        && !shortcuts.iter().any(|s| normalize(s) == want)
+    {
+        return Ok(Launch::System(exe));
     }
     // An installed app, by its words or (in Arabic letters) by its sound.
     match pick(&want, shortcuts) {
@@ -451,9 +523,6 @@ pub fn resolve_with(
             Launch::Link(_) => Ok(Launch::Link((*web).into())),
             app => Ok(app),
         };
-    }
-    if let Some((_, exe)) = SYSTEM_APPS.iter().find(|(names, _)| names.contains(&want.as_str())) {
-        return Ok(Launch::System(exe));
     }
     if let Some((_, scheme, web)) = STORE_APPS.iter().find(|(names, _, _)| names.contains(&want.as_str())) {
         if let Some(scheme) = scheme.filter(|s| registered(s.trim_end_matches(':'))) {
@@ -710,6 +779,11 @@ pub enum WindowAction {
     SortName,
     SortSize,
     SortType,
+    /// Ctrl+Z in File Explorer: the last move, copy, rename or delete.
+    UndoFiles,
+    /// The screen, not a window: its brightness.
+    Brighter,
+    Dimmer,
 }
 
 impl WindowAction {
@@ -728,6 +802,9 @@ impl WindowAction {
             "sort_name" => WindowAction::SortName,
             "sort_size" => WindowAction::SortSize,
             "sort_type" => WindowAction::SortType,
+            "undo_files" => WindowAction::UndoFiles,
+            "brighter" => WindowAction::Brighter,
+            "dimmer" => WindowAction::Dimmer,
             _ => return None,
         })
     }
@@ -1172,6 +1249,64 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    #[test]
+    fn notepad_is_windows_own_even_with_notepad_plus_plus_open() {
+        // 0.9.7 on the user's PC: both requests went to Notepad++.
+        let plus = |title: &str| OpenWindow {
+            exe: "notepad++.exe".into(),
+            title: title.into(),
+            folder: false,
+            minimized: false,
+        };
+        let running = [("notepad++.exe".to_string(), r"C:\x\new 1.txt - Notepad++".to_string())];
+        let installed = ["Notepad++".to_string(), "Paint 3D".to_string()];
+        let open = |t: &str| resolve_with(t, &running, &installed, &|_| false);
+        assert_eq!(open("Notepad"), Ok(Launch::System("notepad.exe")));
+        assert_eq!(open("Notepad++"), Ok(Launch::Switch(0)));
+        assert_eq!(open("Paint"), Ok(Launch::System("mspaint.exe")));
+        let w = [plus(r"C:\x\new 1.txt - Notepad++")];
+        assert!(find_window("Notepad", WindowAction::Close, &w).is_err());
+        assert_eq!(find_window("Notepad++", WindowAction::Close, &w), Ok(0));
+        assert_eq!(
+            find_window(r"C:\x\new 1.txt - Notepad++", WindowAction::Close, &w),
+            Ok(0)
+        );
+    }
+
+    #[test]
+    fn a_new_folder_has_a_known_place_and_a_name_windows_takes() {
+        assert_eq!(
+            new_folder("Desktop new folder تجربة"),
+            Some(Ok((KnownFolder::Desktop, "تجربة")))
+        );
+        assert_eq!(
+            new_folder("Downloads new folder Trip 2026"),
+            Some(Ok((KnownFolder::Downloads, "Trip 2026")))
+        );
+        assert_eq!(new_folder("Downloads"), None);
+        assert_eq!(new_folder("Chrome new folder x"), None, "not a folder of the user's");
+        for bad in [r"..\x", "a/b", "c:x", "con", "LPT1.txt", "x.", "a\u{202e}b", ".."] {
+            let line = format!("Desktop new folder {bad}");
+            let r = new_folder(&line);
+            assert!(matches!(r, Some(Err(_))), "{bad}: {r:?}");
+        }
+    }
+
+    #[test]
+    fn undo_and_redo_keys_are_recognized() {
+        let down = |k: &str| PlannedEvent::KeyDown { key: k.into() };
+        let up = |k: &str| PlannedEvent::KeyUp { key: k.into() };
+        assert!(undoes(&[down("control"), down("z"), up("z"), up("control")], &[]));
+        assert!(undoes(&[down("control"), down("y")], &[]));
+        assert!(
+            undoes(&[down("z")], &["control".into()]),
+            "control held by an earlier line"
+        );
+        assert!(!undoes(&[down("control"), down("c")], &[]));
+        assert!(!undoes(&[down("control"), up("control"), down("z")], &[]));
+        assert!(!undoes(&[PlannedEvent::Unicode { text: "z".into() }], &[]));
     }
 
     #[test]

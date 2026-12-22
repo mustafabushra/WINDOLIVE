@@ -11,9 +11,10 @@ isolated; the enforcement is the client's per-frame window mask.
 from __future__ import annotations
 
 import time
-from io import BytesIO
 
-from PIL import Image, ImageChops, ImageDraw
+import numpy as np
+
+from .picture import Picture
 
 LIT = 24  # gray level above which a pixel counts as content
 MAX_LIT_OUTSIDE = 0.02
@@ -21,16 +22,7 @@ MAX_LIT_OUTSIDE = 0.02
 
 def lit_outside(jpeg: bytes, box: tuple[int, int, int, int]) -> float:
     """Share of lit pixels outside `box` (x0, y0, x1, y1) in frame pixels."""
-    with Image.open(BytesIO(jpeg)) as im:
-        g = im.convert("L")
-    x0, y0, x1, y1 = box
-    mask = Image.new("L", g.size, 255)
-    ImageDraw.Draw(mask).rectangle((x0, y0, x1, y1), fill=0)
-    lit = g.point(lambda v: 255 if v > LIT else 0)
-    hist = ImageChops.multiply(lit, mask).histogram()
-    # The mask rectangle is inclusive (x0..x1, y0..y1), clipped to the image.
-    inside = max(0, min(x1, g.width - 1) - max(x0, 0) + 1) * max(0, min(y1, g.height - 1) - max(y0, 0) + 1)
-    return hist[255] / max(1, g.width * g.height - inside)
+    return _lit_share(Picture.from_jpeg(jpeg), [box])
 
 
 def box_around(
@@ -48,18 +40,21 @@ def box_around(
 def lit_outside_rects(jpeg: bytes, rects: list[list[int]], pad: int = 6) -> float:
     """Share of lit pixels outside the union of window rects [x, y, w, h]
     (each grown by `pad` px for JPEG bleed at the mask edge)."""
-    with Image.open(BytesIO(jpeg)) as im:
-        return _lit_outside_rects(im.convert("L"), rects, pad)
+    return _lit_outside_rects(Picture.from_jpeg(jpeg), rects, pad)
 
 
-def _lit_outside_rects(g: Image.Image, rects: list[list[int]], pad: int = 6) -> float:
-    keep = Image.new("L", g.size, 255)
-    draw = ImageDraw.Draw(keep)
-    for x, y, w, h in rects:
-        draw.rectangle((x - pad, y - pad, x + w + pad, y + h + pad), fill=0)
-    outside = keep.histogram()[255]
-    lit = g.point(lambda v: 255 if v > LIT else 0)
-    return ImageChops.multiply(lit, keep).histogram()[255] / max(1, outside)
+def _lit_outside_rects(im: Picture, rects: list[list[int]], pad: int = 6) -> float:
+    return _lit_share(im, [(x - pad, y - pad, x + w + pad, y + h + pad) for x, y, w, h in rects])
+
+
+def _lit_share(im: Picture, boxes) -> float:
+    """Share of lit pixels among those outside every box. A box holds its
+    right and bottom edges too, and is clipped to the picture."""
+    outside = np.ones((im.height, im.width), bool)
+    for x0, y0, x1, y1 in boxes:
+        outside[max(0, y0) : max(0, y1 + 1), max(0, x0) : max(0, x1 + 1)] = False
+    lit = im.gray().pixels > LIT
+    return int(np.count_nonzero(lit & outside)) / max(1, int(np.count_nonzero(outside)))
 
 
 def _rects(rects) -> list[list[int]]:
@@ -113,10 +108,10 @@ class FrameGuard:
         if self.tripped:
             self.blocked += 1
             return False
-        with Image.open(BytesIO(jpeg)) as im:
-            size = im.size
-            rects = self.by_size.get(size) or self.any_size
-            frac = _lit_outside_rects(im.convert("L"), rects) if rects else 1.0
+        im = Picture.from_jpeg(jpeg)
+        size = im.size
+        rects = self.by_size.get(size) or self.any_size
+        frac = _lit_outside_rects(im, rects) if rects else 1.0
         ok = bool(rects) and frac <= self.limit
         if len(self.log) < 64:
             self.log.append((size[0], size[1], round(frac, 4), ok))

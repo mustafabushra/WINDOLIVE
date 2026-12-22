@@ -37,7 +37,6 @@ import base64
 import json
 import ssl
 import time
-from io import BytesIO
 from typing import Any, AsyncIterator, Callable, Sequence
 
 import certifi
@@ -97,14 +96,11 @@ def fit_frame(frame: Frame, max_edge: int = MAX_EDGE) -> bytes:
     """The frame's JPEG, scaled down when its longest edge passes `max_edge`."""
     if max(frame.width, frame.height) <= max_edge:
         return frame.jpeg
-    from PIL import Image
+    from ..capture.gate import fit_size
+    from ..picture import Picture
 
-    with Image.open(BytesIO(frame.jpeg)) as im:
-        im = im.convert("RGB")
-        im.thumbnail((max_edge, max_edge))
-        buf = BytesIO()
-        im.save(buf, "JPEG", quality=80)
-    return buf.getvalue()
+    im = Picture.from_jpeg(frame.jpeg)
+    return im.resize(fit_size(*im.size, max_edge), "cubic").jpeg(80)
 
 
 def usage_from(u: dict[str, Any]) -> Usage:
@@ -117,6 +113,7 @@ def usage_from(u: dict[str, Any]) -> Usage:
 
 
 class GeminiInteractionsBackend:
+    comes_back = True  # a dropped conversation is started again
     max_fps = 1.0
     audio_rate = IN_RATE
     prefers_crops = False  # frames are a video stream: keep them whole

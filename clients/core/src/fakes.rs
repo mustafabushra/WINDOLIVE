@@ -115,11 +115,16 @@ pub struct FakeInput {
     /// Every release, with what it let go of.
     pub released: Rc<RefCell<Vec<Vec<String>>>>,
     pub fail_after: Rc<RefCell<Option<usize>>>,
+    /// Whether the last `open` or `window` could move the pointer.
+    pub may_point: Rc<RefCell<bool>>,
     /// The marks on the screen now.
     pub shown: Rc<RefCell<Vec<Mark>>>,
 }
 
 impl Input for FakeInput {
+    fn may_point(&mut self, may: bool) {
+        *self.may_point.borrow_mut() = may;
+    }
     fn show(&mut self, marks: &[Mark]) {
         let mut shown = self.shown.borrow_mut();
         if marks.is_empty() {
@@ -212,6 +217,7 @@ pub struct FakeHandles {
     /// The app the fake reports in front (full screen).
     pub front: Rc<RefCell<Option<TargetBinding>>>,
     pub shown: Rc<RefCell<Vec<Mark>>>,
+    pub may_point: Rc<RefCell<bool>>,
     pub opened: Rc<RefCell<Vec<String>>>,
 }
 
@@ -244,6 +250,7 @@ pub fn backends(target: Option<TargetBinding>) -> (Backends, FakeHandles) {
         front: ax.front.clone(),
         opened: input.opened.clone(),
         shown: input.shown.clone(),
+        may_point: input.may_point.clone(),
     };
     (
         Backends {

@@ -1,4 +1,4 @@
-"""Screen grab backends. Each returns a PIL image already at the target size.
+"""Screen grab backends. Each returns a Picture already at the target size.
 
 - ScreenCaptureKit (macOS 14+): SCScreenshotManager with an SCContentFilter
   that can exclude apps by bundle id. The GPU scales to the target size, so a
@@ -12,8 +12,7 @@ import sys
 import threading
 import time
 
-from PIL import Image
-
+from ..picture import Picture
 from ..types import DisplayGeometry
 from .gate import downscale, fit_size
 
@@ -22,15 +21,14 @@ class CaptureError(RuntimeError):
     pass
 
 
-def _cgimage_to_pil(cgimage) -> Image.Image:
+def _from_cgimage(cgimage) -> Picture:
     import Quartz as Q
 
     w = Q.CGImageGetWidth(cgimage)
     h = Q.CGImageGetHeight(cgimage)
     bpr = Q.CGImageGetBytesPerRow(cgimage)
     data = Q.CGDataProviderCopyData(Q.CGImageGetDataProvider(cgimage))
-    img = Image.frombuffer("RGBA", (w, h), bytes(data), "raw", "BGRA", bpr, 1)
-    return img.convert("RGB")
+    return Picture.from_bgrx(bytes(data), (w, h), bpr)
 
 
 def _wait(fn, timeout: float = 5.0):
@@ -92,7 +90,7 @@ class SCKBackend:
         self._filter_at = now
         return self._filter
 
-    def grab(self, display: DisplayGeometry, max_edge: int) -> Image.Image:
+    def grab(self, display: DisplayGeometry, max_edge: int) -> Picture:
         import ScreenCaptureKit as SCK
 
         filt = self._get_filter(display)
@@ -107,7 +105,7 @@ class SCKBackend:
         )
         if image is None:
             raise CaptureError(f"capture failed: {error}")
-        return _cgimage_to_pil(image)
+        return _from_cgimage(image)
 
 
 class MSSBackend:
@@ -120,7 +118,7 @@ class MSSBackend:
         # Capturer thread), so create one per grab instead of sharing it.
         self._mss = mss.MSS
 
-    def grab(self, display: DisplayGeometry, max_edge: int) -> Image.Image:
+    def grab(self, display: DisplayGeometry, max_edge: int) -> Picture:
         region = {
             "left": int(display.x),
             "top": int(display.y),
@@ -129,12 +127,12 @@ class MSSBackend:
         }
         with self._mss() as sct:
             shot = sct.grab(region)
-        # ScreenShot.bgra copies the whole buffer. Pillow can read raw directly
-        # and still give us an independent RGB image.
+        # ScreenShot.bgra copies the whole buffer. raw is read in place, and
+        # the picture is still an independent copy.
         pixels = getattr(shot, "raw", None)
         if pixels is None:
             pixels = shot.bgra
-        img = Image.frombytes("RGB", shot.size, pixels, "raw", "BGRX")
+        img = Picture.from_bgrx(pixels, shot.size)
         return downscale(img, max_edge)
 
 

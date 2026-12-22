@@ -12,9 +12,8 @@ No TCP, model or OS input: real WebSocket frames against a fake planner.
 
 import asyncio
 import time
-from io import BytesIO
 
-from PIL import Image
+import pictures
 
 from brain_host import as_brain_host
 from windolive.act.executor import ExecResult
@@ -29,9 +28,7 @@ TIMEOUT = 1.5
 
 
 def jpeg(color):
-    buf = BytesIO()
-    Image.new("RGB", (128, 96), color).save(buf, "JPEG")
-    return buf.getvalue()
+    return pictures.jpeg((128, 96), color)
 
 
 async def frame(ws, seq, ts, color, captured=None, meta_delay=0.0):

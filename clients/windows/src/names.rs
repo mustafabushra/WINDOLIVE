@@ -23,14 +23,16 @@ const MAX_CHOICE_CHARS: usize = 60;
 /// Fewer consonants than this say too little ("كود" would be any "code").
 const MIN_SOUNDS: usize = 3;
 
-/// Lowercase words only: "Google Chrome.exe" -> "google chrome". Arabic
+/// Lowercase words only: "Google Chrome.exe" -> "google chrome", and
+/// "Notepad++" -> "notepad plus plus", which is not Notepad. Arabic
 /// letters written more than one way become one (أ إ آ -> ا, ة -> ه, ى -> ي).
 pub fn normalize(name: &str) -> String {
     let lower = name.trim().to_lowercase();
     let lower = lower
         .strip_suffix(".exe")
         .or_else(|| lower.strip_suffix(".lnk"))
-        .unwrap_or(&lower);
+        .unwrap_or(&lower)
+        .replace("++", " plus plus ");
     lower
         .chars()
         .filter(|c| !matches!(c, '\u{64b}'..='\u{65f}' | '\u{670}' | '\u{640}' | '\u{200c}'..='\u{200f}'))
@@ -161,6 +163,9 @@ pub fn score(want: &str, have: &str) -> u8 {
     if want == have {
         return 3;
     }
+    if !want.contains("plus") && have.contains(&format!("{want} plus plus")) {
+        return 0; // "Notepad" is never Notepad++
+    }
     let words: Vec<&str> = have.split(' ').collect();
     if want.split(' ').all(|w| words.iter().any(|h| h.starts_with(w))) {
         return 2;
@@ -244,6 +249,16 @@ mod tests {
 
     fn names(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn notepad_is_not_notepad_plus_plus() {
+        let apps = names(&["Notepad++", "Paint 3D"]);
+        assert_eq!(pick("Notepad", &apps), Pick::None);
+        for said in ["Notepad++", "notepad ++", "notepad plus plus"] {
+            assert_eq!(pick(said, &apps), Pick::One(0), "{said}");
+        }
+        assert_eq!(normalize("notepad++.exe"), "notepad plus plus");
     }
 
     #[test]

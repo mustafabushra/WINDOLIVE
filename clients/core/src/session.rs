@@ -826,8 +826,16 @@ impl<T: Transport> Client<T> {
         if self.cfg.mode == Mode::DryRun {
             return Ok(json!({ "via": "dry-run", "planned": ["open"] }));
         }
+        self.let_it_point();
         let via = self.b.input.open(name)?;
         Ok(json!({ "via": via }))
+    }
+
+    /// The pointer shows where windows open and change only when it is the
+    /// agent's to move: never in Background mode or with a target app.
+    fn let_it_point(&mut self) {
+        let may = self.cfg.mode == Mode::Drive && matches!(self.cfg.scope, CaptureScope::FullScreen { .. });
+        self.b.input.may_point(may);
     }
 
     /// `window ACTION "name"`: no input events. A session with a target app
@@ -846,6 +854,7 @@ impl<T: Transport> Client<T> {
         if self.cfg.mode != Mode::Drive {
             return Err("bad_command: windows are changed only with real control on".into());
         }
+        self.let_it_point();
         let via = self.b.input.window(action, name)?;
         Ok(json!({ "via": via }))
     }

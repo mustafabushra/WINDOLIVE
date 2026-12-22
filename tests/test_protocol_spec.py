@@ -13,12 +13,11 @@ import ast
 import asyncio
 import json
 import re
-from io import BytesIO
 from pathlib import Path
 
 import pytest
 from jsonschema import Draft202012Validator
-from PIL import Image
+import pictures
 
 import windolive
 from windolive.config import Config
@@ -196,9 +195,7 @@ class FakeWS:
 
 
 def jpeg(w=128, h=96, color="white") -> bytes:
-    buf = BytesIO()
-    Image.new("RGB", (w, h), color).save(buf, "JPEG")
-    return buf.getvalue()
+    return pictures.jpeg((w, h), color)
 
 
 async def client_says(s: Session, kind: str, sent: list, **data):

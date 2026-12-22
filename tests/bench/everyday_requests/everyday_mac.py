@@ -16,9 +16,8 @@ import hashlib
 import re
 import shlex
 from dataclasses import dataclass, field
-from io import BytesIO
 
-from PIL import Image
+from windolive.picture import Picture
 
 APPS = ("Finder", "Safari", "Calculator", "Mail", "TextEdit", "Notes")
 FOLDERS = ("Downloads", "Documents", "Desktop")
@@ -87,9 +86,7 @@ class FakeMac:
 
     def jpeg(self) -> bytes:
         digest = hashlib.sha256(repr(self.state()).encode()).digest()
-        buf = BytesIO()
-        Image.new("RGB", (128, 96), tuple(digest[:3])).save(buf, "JPEG")
-        return buf.getvalue()
+        return Picture.new((128, 96), tuple(digest[:3])).jpeg(75)
 
     # ------------------------------------------------------------ commands
     def _app(self, name: str) -> str | None:

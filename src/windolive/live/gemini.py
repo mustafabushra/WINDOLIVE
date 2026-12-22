@@ -70,6 +70,7 @@ class GeminiLiveBackend:
     ):
         if not api_key:
             raise ProviderError("no Gemini API key (set GEMINI_API_KEY)")
+        self.comes_back = True  # a dropped conversation is started again
         self.model = model.removeprefix("models/")
         self.name = f"gemini-live:{self.model}"
         self._key = api_key

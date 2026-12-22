@@ -26,6 +26,8 @@ PAY = "pay"
 SIGN_IN = "sign_in"
 CLOSE = "close"
 PC = "pc"
+FILES = "files"
+ENTER = "enter"
 
 _KINDS = (
     (
@@ -65,6 +67,8 @@ _WHY = {
     DELETE: ("هذا يحذف، وممكن ما يرجع.", "This deletes something, and it may not come back."),
     PAY: ("هذا فيه دفع أو شراء.", "This pays or buys something."),
     SIGN_IN: ("هذا فيه تسجيل دخول أو كلمة سر.", "This signs in or uses a password."),
+    FILES: ("ممكن يكون تغيير سويته أنت قبل.", "It may be a change you made yourself earlier."),
+    ENTER: ("إذا هذي محادثة، راح ينرسل.", "If this is a chat, it will be sent."),
     CLOSE: ("أي شي ما انحفظ فيه ممكن يضيع.", "Anything not saved there may be lost."),
 }
 _ROLES_AR = {
@@ -159,6 +163,12 @@ def question(
     elif verb == "open":
         what = clean(cmd.args.get("text", ""), 90)
         ask = say(f"أفتح «{what}»؟", f"Open “{what}”?")
+    elif verb == "window" and cmd.args.get("action") == "undo_files":
+        ask = say(
+            "أرجّع آخر تغيير صار في ملفاتك (نقل أو نسخ أو تسمية أو حذف)؟",
+            "Undo the last change to your files (a move, copy, rename or delete)?",
+        )
+        kind = FILES
     elif verb == "window":
         what = clean(cmd.args.get("text", ""))
         ask = say(f"أقفل نافذة «{what}»؟", f"Close the “{what}” window?") if what else ""
@@ -177,7 +187,12 @@ def question(
                 PC,
             )
         elif typed and "Enter" in combo:
-            ask, kind = say(f"أرسل «{typed}»{inside}؟", f"Send “{typed}”{inside}?"), None
+            if kind_of(request) == SEND or reason.startswith("sends"):
+                ask, kind = say(f"أرسل «{typed}»{inside}؟", f"Send “{typed}”{inside}?"), None
+            else:
+                # The field is not known: a chat sends it, a name box keeps it.
+                ask = say(f"أضغط Enter بعد «{typed}»{inside}؟", f"Press Enter after “{typed}”{inside}?")
+                kind = ENTER
         elif reason.startswith("sends"):
             ask, kind = say(f"أرسل اللي مكتوب{inside}؟", f"Send what is written{inside}?"), SEND
         elif name:

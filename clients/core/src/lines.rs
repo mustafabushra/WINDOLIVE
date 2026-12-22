@@ -104,7 +104,7 @@ pub enum Line {
 }
 
 /// What `window` can do to a window.
-pub const WINDOW_ACTIONS: [&str; 13] = [
+pub const WINDOW_ACTIONS: [&str; 16] = [
     "minimize",
     "maximize",
     "restore",
@@ -118,6 +118,9 @@ pub const WINDOW_ACTIONS: [&str; 13] = [
     "sort_name",
     "sort_size",
     "sort_type",
+    "undo_files",
+    "brighter",
+    "dimmer",
 ];
 pub const MAX_TYPE_CHARS: usize = 2_000;
 pub const MAX_WAIT_MS: u64 = 10_000;

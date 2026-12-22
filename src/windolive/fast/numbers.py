@@ -20,7 +20,7 @@ def _f(text: str) -> frozenset[str]:
 _SHOW = _f(
     "ورني وريني وريلي ورينا اظهر اظهري اعرض اعرضي حط حطي حطلي ضع ابي ابغى ابغا بدي عاوز عايز طلع show display put"
 )
-_HIDE = _f("اخفي خفي شيل شيلي ازل امسح امسحي بطل hide remove clear")
+_HIDE = _f("اخفي خفي شيل شل شيلي ازل امسح امسحي بطل hide remove clear")
 _NUMBERS = _f("ارقام الارقام أرقام numbers")
 _NUMBER_VERB = _f("رقم رقملي رقمي number")
 _BUTTONS = _f("الازرار ازرار الأزرار الزراير زراير buttons controls")

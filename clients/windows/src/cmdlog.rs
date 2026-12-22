@@ -221,6 +221,9 @@ fn window_ar(action: &str) -> Option<&'static str> {
         "sort_name" => "ترتيب بالاسم",
         "sort_size" => "ترتيب بالحجم",
         "sort_type" => "ترتيب بالنوع",
+        "brighter" => "رفع سطوع الشاشة",
+        "dimmer" => "خفض سطوع الشاشة",
+        "undo_files" => "إرجاع آخر تغيير في الملفات",
         _ => return None,
     })
 }

@@ -166,6 +166,35 @@ const TABLE: &[(&str, &str)] = &[
         "Another program is using Windolive's port (8765). Close it or restart the PC, then try again.",
         "فيه برنامج ثاني ماسك منفذ Windolive (8765). سكّره أو أعد تشغيل الجهاز وجرب مرة ثانية.",
     ),
+    (
+        "The voice conversation dropped and did not come back. Press the shortcut to talk again.",
+        "انقطعت المحادثة الصوتية وما رجعت. اضغط الاختصار عشان نكمل.",
+    ),
+    ("The task took too long, so it was stopped.", "المهمة طولت، فوقفتها."),
+    (
+        "The same step kept repeating and nothing changed, so I stopped.",
+        "نفس الخطوة تتكرر وما يتغير شي، فوقفت.",
+    ),
+    (
+        "I could not see that it worked. Look at the screen, and tell me if it did not.",
+        "ما قدرت أتأكد إنها نفعت. شوف الشاشة، وقل لي إذا ما ضبطت.",
+    ),
+    (
+        "I tried many steps and did not finish. Say it another way, or in smaller parts.",
+        "جربت خطوات كثيرة وما خلصت. قلها بطريقة ثانية، أو جزء جزء.",
+    ),
+    (
+        "Still working on the last task. Say stop first, or wait a moment.",
+        "لسه أشتغل على الطلب الأخير. قل وقف أول، أو انتظر لحظة.",
+    ),
+    (
+        "The screen did not reach me, so nothing was done. Try again.",
+        "ما وصلتني صورة الشاشة، فما سويت شي. جرب مرة ثانية.",
+    ),
+    (
+        "Something went wrong. The details are in the log (right-click the icon by the clock).",
+        "صار خطأ غير متوقع. التفاصيل في السجل (زر يمين على الأيقونة جنب الساعة).",
+    ),
     // Tray menu.
     ("Type a request…", "اكتب طلب…"),
     ("Real control (mouse and keyboard)", "تحكم فعلي (الماوس والكيبورد)"),

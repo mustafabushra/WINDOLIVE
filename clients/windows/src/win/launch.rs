@@ -4,7 +4,8 @@
 //! that came from the request.
 
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::mpsc::TryRecvError;
+use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::ERROR_SUCCESS;
@@ -20,8 +21,8 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::{HSTRING, PCWSTR, w};
 
-use super::{probe, shell, window};
-use crate::launch::{self, Browser, KnownFolder, Launch, WindowAction};
+use super::{cue, probe, shell, window};
+use crate::launch::{self, Browser, KnownFolder, Launch, OpenWindow, WindowAction};
 
 const MAX_SHORTCUTS: usize = 3000;
 const MAX_DEPTH: usize = 6;
@@ -109,41 +110,102 @@ fn store_and_desktop_apps() -> windows::core::Result<Vec<(String, HSTRING)>> {
     Ok(out)
 }
 
-/// Listing takes a moment, so it is kept for a while; a name that is not
+/// Listing takes a moment (seconds on a PC with many Store apps), so it is
+/// kept for a while and read again in the background; a name that is not
 /// found is looked up in a fresh list, so a new app opens at once.
 const APPS_FRESH: Duration = Duration::from_secs(300);
+/// A list this new is not read again for a name it does not have.
+const APPS_JUST_READ: Duration = Duration::from_secs(10);
 const APPS_WAIT: Duration = Duration::from_secs(2);
+/// The shell can hang on a broken extension: then another read may start.
+const APPS_HUNG: Duration = Duration::from_secs(30);
 type AppList = Vec<(String, HSTRING)>;
-static APPS: Mutex<Option<(Instant, AppList)>> = Mutex::new(None);
+
+struct Apps {
+    list: Option<(Instant, AppList)>,
+    /// When the read that is going on now began.
+    reading: Option<Instant>,
+}
+static APPS: Mutex<Apps> = Mutex::new(Apps {
+    list: None,
+    reading: None,
+});
+static APPS_READ: Condvar = Condvar::new();
+
+fn kept() -> MutexGuard<'static, Apps> {
+    APPS.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// Read the list on a thread of its own, unless that is being done. What it
+/// reads is kept however long it takes: 0.9.7 dropped a list that took over
+/// two seconds, and then waited two seconds for each app it opened.
+fn read_apps(now: &mut Apps) {
+    if now.reading.is_some_and(|t| t.elapsed() < APPS_HUNG) {
+        return;
+    }
+    let began = Instant::now();
+    now.reading = Some(began);
+    std::thread::spawn(move || {
+        let mut list = Vec::new();
+        for dir in shortcut_dirs() {
+            walk(&dir, 0, &mut list);
+        }
+        let store = store_and_desktop_apps();
+        let mut now = kept();
+        if now.reading == Some(began) {
+            now.reading = None;
+        }
+        match store {
+            Ok(more) => {
+                list.extend(more);
+                now.list = Some((Instant::now(), list));
+            }
+            // Better the shortcuts alone than nothing, but never in place
+            // of a whole list.
+            Err(_) if now.list.is_none() => now.list = Some((Instant::now(), list)),
+            Err(_) => {}
+        }
+        APPS_READ.notify_all();
+    });
+}
 
 /// (the installed apps, whether they were read just now).
 pub fn apps(fresh: bool) -> (AppList, bool) {
-    let kept = || APPS.lock().unwrap_or_else(|p| p.into_inner());
-    if !fresh && let Some((at, list)) = kept().clone() {
-        if at.elapsed() >= APPS_FRESH {
+    let mut now = kept();
+    let since = Instant::now();
+    if let Some((at, list)) = &now.list {
+        let list = list.clone();
+        if at.elapsed() < APPS_JUST_READ {
+            return (list, true);
+        }
+        if !fresh {
             // Used as it is, and read again for the next request.
-            std::thread::spawn(|| apps(true));
+            if at.elapsed() >= APPS_FRESH {
+                read_apps(&mut now);
+            }
+            return (list, false);
         }
-        return (list, false);
     }
-    let mut list = Vec::new();
-    for dir in shortcut_dirs() {
-        walk(&dir, 0, &mut list);
+    // A read that began earlier may have missed what was installed since.
+    read_apps(&mut now);
+    let done = |a: &Apps| a.list.as_ref().is_some_and(|(at, _)| *at >= since);
+    while !done(&now) && since.elapsed() < APPS_WAIT {
+        let left = APPS_WAIT.saturating_sub(since.elapsed());
+        now = APPS_READ.wait_timeout(now, left).unwrap_or_else(|p| p.into_inner()).0;
     }
-    // The shell can hang on a broken extension: never wait for it for long.
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = tx.send(store_and_desktop_apps().unwrap_or_default());
-    });
-    match rx.recv_timeout(APPS_WAIT) {
-        Ok(more) => {
-            list.extend(more);
-            *kept() = Some((Instant::now(), list.clone()));
+    let read = done(&now);
+    match &now.list {
+        Some((_, list)) => (list.clone(), read),
+        // Still being read: what the Start menu alone has.
+        None => {
+            drop(now);
+            let mut list = Vec::new();
+            for dir in shortcut_dirs() {
+                walk(&dir, 0, &mut list);
+            }
+            (list, true)
         }
-        // Not kept: the next request tries again.
-        Err(_) => *kept() = None,
     }
-    (list, true)
 }
 
 /// List the installed apps ahead of the first request, off the session's
@@ -187,11 +249,17 @@ fn shell_open_now(target: &HSTRING, args: &HSTRING) -> Result<(), String> {
 const OPEN_WAIT: Duration = Duration::from_millis(1500);
 /// How long to look for the window of what was opened, from the start.
 const SEEN_WAIT: Duration = Duration::from_millis(2500);
+/// The same for a link once Windows took it: a browser that is open already
+/// may show it without anything a window list tells.
+const LINK_SEEN_WAIT: Duration = Duration::from_millis(1200);
+/// Between two looks.
+const LOOK_EVERY: Duration = Duration::from_millis(15);
 
-/// Open it and see it open: `via` once its window is there and in front,
-/// "open-starting" when Windows took the request but no window came yet.
-fn shell_open(target: &HSTRING, args: &str, via: &'static str) -> Result<&'static str, String> {
-    let before: Vec<isize> = window::list().iter().map(|(h, _)| *h).collect();
+/// Open it and see it open: `via` as soon as its window is there and in
+/// front, "open-starting" when Windows took the request but no window came
+/// yet. `app`: its name, to show it on the taskbar meanwhile.
+fn shell_open(target: &HSTRING, args: &str, via: &'static str, app: &str) -> Result<&'static str, String> {
+    let before: Vec<(isize, String)> = window::list().into_iter().map(|(h, w)| (h, w.title)).collect();
     let front = window::front();
     let since = Instant::now();
     let (target, args) = (target.clone(), HSTRING::from(args));
@@ -199,24 +267,70 @@ fn shell_open(target: &HSTRING, args: &str, via: &'static str) -> Result<&'stati
     std::thread::spawn(move || {
         let _ = tx.send(shell_open_now(&target, &args));
     });
-    rx.recv_timeout(OPEN_WAIT).unwrap_or(Ok(()))?;
-    while since.elapsed() < SEEN_WAIT {
+    cue::starting(app);
+    // A tab opened in a window that was in front already: its title changes.
+    let in_a_tab = via != "open-app";
+    let mut taken = false;
+    let arrived = |h: isize| {
+        cue::arrived(probe::hwnd(h));
+        Ok(via)
+    };
+    loop {
+        if !taken {
+            match rx.try_recv() {
+                Ok(r) => {
+                    r?;
+                    taken = true;
+                }
+                Err(TryRecvError::Disconnected) => taken = true,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
         let now = window::front();
         if now != front && window::list().iter().any(|(h, _)| *h == now) {
-            return Ok(via);
+            return arrived(now);
+        }
+        if in_a_tab && taken && before.iter().any(|(h, t)| *h == now && *t != probe::title(now)) {
+            return arrived(now);
         }
         // Opened behind the others: Windows keeps the front for the app
-        // that had it.
-        if let Some((h, _)) = window::list().iter().find(|(h, w)| !before.contains(h) && !w.minimized) {
-            std::thread::sleep(Duration::from_millis(150));
-            if window::front() != *h {
+        // that had it. It gets a moment to come forward by itself.
+        let new = |(h, w): &&(isize, OpenWindow)| !w.minimized && !before.iter().any(|(b, _)| b == h);
+        if let Some((h, _)) = window::list().iter().find(new) {
+            if !window::seen(|| window::front() == *h, Duration::from_millis(150)) {
                 let _ = window::switch_to(probe::hwnd(*h));
             }
-            return Ok(via);
+            return arrived(*h);
         }
-        std::thread::sleep(Duration::from_millis(100));
+        let wait = match (taken, via) {
+            (false, _) => OPEN_WAIT,
+            (true, "open-link") => LINK_SEEN_WAIT,
+            _ => SEEN_WAIT,
+        };
+        if since.elapsed() >= wait {
+            return Ok("open-starting");
+        }
+        std::thread::sleep(LOOK_EVERY);
     }
-    Ok("open-starting")
+}
+
+/// Make the folder `name` in `place` and show it selected in File Explorer.
+/// One that is there already is left alone.
+pub fn make_folder(place: &Path, name: &str) -> Result<&'static str, String> {
+    let path = place.join(name);
+    match std::fs::create_dir(&path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Err(format!(
+                "folder_exists: there is already something named {name:?} there"
+            ));
+        }
+        Err(e) => return Err(format!("folder_failed: {e}")),
+    }
+    if !shell::reveal(&path) {
+        let _ = shell_open(&HSTRING::from(place.as_os_str()), "", "open-folder", "");
+    }
+    Ok("new-folder")
 }
 
 fn known_folder(f: KnownFolder) -> Result<HSTRING, String> {
@@ -333,6 +447,7 @@ fn open_profile(b: &'static Browser, asked: Option<&str>) -> Result<Option<&'sta
         &HSTRING::from(exe),
         &format!("--profile-directory=\"{dir}\""),
         "open-app",
+        b.name,
     )
     .map(Some)
 }
@@ -349,13 +464,20 @@ fn open_other_browser(id: Option<String>) -> Result<&'static str, String> {
         .and_then(|c| launch::program_of(&c))
         .filter(|p| Path::new(p).is_file());
     let Some(exe) = exe else {
-        return shell_open(&HSTRING::from("https://www.google.com"), "", "open-link");
+        return shell_open(&HSTRING::from("https://www.google.com"), "", "open-link", "");
     };
     let file = Path::new(&exe).file_name().map(|f| f.to_string_lossy().to_string());
     if let Some((h, _)) = window::list().iter().find(|(_, w)| Some(&w.exe) == file.as_ref()) {
-        return window::switch_to(probe::hwnd(*h)).map(|()| "open-switch");
+        return show_window(*h);
     }
-    shell_open(&HSTRING::from(exe), "", "open-app")
+    shell_open(&HSTRING::from(exe), "", "open-app", "")
+}
+
+/// Bring an open window to the front and point at it.
+fn show_window(h: isize) -> Result<&'static str, String> {
+    window::switch_to(probe::hwnd(h))?;
+    cue::arrived(probe::hwnd(h));
+    Ok("open-switch")
 }
 
 /// Start or switch to `target` (see `crate::launch`). Returns `observed.via`.
@@ -366,7 +488,15 @@ pub fn open(target: &str) -> Result<&'static str, String> {
             None => std::env::var("USERPROFILE").map_err(|_| "open: no user folder".to_string())?,
         };
         let link = launch::search_link(&path, words);
-        return shell_open(&HSTRING::from(link), "", "open-folder");
+        return shell_open(&HSTRING::from(link), "", "open-folder", "");
+    }
+    if let Some(new) = launch::new_folder(target) {
+        let (at, name) = new?;
+        return make_folder(&PathBuf::from(known_folder(at)?.to_os_string()), name);
+    }
+    // A link needs no list of what is installed or open.
+    if let Some(Ok(Launch::Link(url))) = launch::direct(target) {
+        return shell_open(&HSTRING::from(url), "", "open-link", "");
     }
     let (name, profile) = launch::split_profile(target);
     let mut target = target;
@@ -390,10 +520,14 @@ pub fn open(target: &str) -> Result<&'static str, String> {
     let windows = window::list();
     // A folder that is open already is shown, not opened a second time.
     if let Some(i) = launch::open_folder_window(target, &windows.iter().map(|(_, w)| w.clone()).collect::<Vec<_>>()) {
-        return window::act(probe::hwnd(windows[i].0), WindowAction::Front).map(|_| "open-switch");
+        return window::act(probe::hwnd(windows[i].0), WindowAction::Front).and_then(|_| show_window(windows[i].0));
     }
     let named: Vec<(String, String)> = windows.iter().map(|(_, w)| (w.exe.clone(), w.title.clone())).collect();
-    let (mut installed, just_read) = apps(false);
+    // Nor does a folder, or a refusal.
+    let (mut installed, just_read) = match launch::direct(target) {
+        Some(_) => (Vec::new(), true),
+        None => apps(false),
+    };
     let pick = |installed: &AppList| {
         let names: Vec<String> = installed.iter().map(|(n, _)| n.clone()).collect();
         launch::resolve_with(target, &named, &names, &scheme_registered)
@@ -404,10 +538,10 @@ pub fn open(target: &str) -> Result<&'static str, String> {
         found = pick(&installed);
     }
     match found.map_err(with_taskbar)? {
-        Launch::Link(url) => shell_open(&HSTRING::from(url), "", "open-link"),
-        Launch::Folder(f) => shell_open(&known_folder(f)?, "", "open-folder"),
-        Launch::Shortcut(i) => shell_open(&installed[i].1, "", "open-app"),
-        Launch::System(exe) => shell_open(&HSTRING::from(exe), "", "open-app"),
-        Launch::Switch(i) => window::switch_to(probe::hwnd(windows[i].0)).map(|()| "open-switch"),
+        Launch::Link(url) => shell_open(&HSTRING::from(url), "", "open-link", ""),
+        Launch::Folder(f) => shell_open(&known_folder(f)?, "", "open-folder", ""),
+        Launch::Shortcut(i) => shell_open(&installed[i].1, "", "open-app", &installed[i].0),
+        Launch::System(exe) => shell_open(&HSTRING::from(exe), "", "open-app", target),
+        Launch::Switch(i) => show_window(windows[i].0),
     }
 }

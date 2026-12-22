@@ -5,6 +5,7 @@ import json
 
 import pytest
 
+from windolive.clock import SessionClock
 from windolive.live.agent import LiveAgent
 from windolive.live.memory import MAX_FACTS, Memory, MemoryError_
 
@@ -127,6 +128,7 @@ def test_smart_mode_hands_every_job_to_the_operator(tmp_path):
 
     class S:
         job = None
+        clock = SessionClock()
 
         async def start(self, text, user=False, context="", learn=None):
             started.append((text, context))

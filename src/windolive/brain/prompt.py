@@ -154,6 +154,11 @@ _WIN_OPEN_LINES = """- Do exactly what was asked, all of it and nothing more. "O
 - Never look for an app by the picture on its taskbar or Start icon, and never minimize, maximize or close a window with a click: icons look alike and those buttons are small. Use open and window.
 - "This window", "it" and "ها" mean the window in front, or the one the task last named.
 - "Sort by date" in a folder is window sort_date "Downloads" (sort_name, sort_size and sort_type too).
+- The sound: press volumeup, press volumedown or press mute. Brightness and Wi-Fi: press win+a. Never click the taskbar: those clicks are refused.
+- A new folder: open "Desktop new folder NAME" (Downloads, Documents, Pictures, Music and Videos too). It makes it and shows it; type nothing.
+- A web address: open "https://...". Never type one into the address bar.
+- Close or minimize a program by its short name: window close "Notepad", not its whole title. Notepad is Windows' own; Notepad++ is another program.
+- A step that worked is over. A second press of a switch (mute, Bluetooth, Wi-Fi) turns it back, and a second screenshot is a second file.
 - "The desktop" is window desktop. "Start" is press win. After either, stop: the user says what comes next.
 - Several things fit (two apps, two files, two people with that name, several browser profiles)? Do not pick one. Ask with one say that names the real choices ("Work or Personal?"), and stop. When the screen or an earlier answer already settles it, do not ask.
 - The user asks where something is or how to do it themselves ("وين أضغط؟", "وريني كيف", "where do I click?"): show them, do not do it for them. Write say with the answer in a few words, then mark the place: point #N "label" when it is in this turn's list, else highlight X Y W H or circle X Y R around it, or arrow X1 Y1 X2 Y2. The marks are drawn over the screen for the user, you will not see them in the screenshots, and they go by themselves. Then done.
@@ -166,7 +171,10 @@ WIN_OPEN_COMMAND_LINE = (
     'open "Name"               (start or switch to an app, or open a folder: open "Chrome", open "Downloads")\n'
     'window ACTION "Name"      (minimize, maximize, restore, close, front, left or right: window minimize "Downloads"; '
     "without a name, the window in front)\n"
+    'open "Desktop new folder Trip" (make a folder)\n'
+    "window undo_files         (undo the last move, rename or delete of the user's files; only when they ask for that)\n"
     "window desktop            (show the desktop; window restore_all brings the windows back)\n"
+    "window brighter           (the screen's brightness; or window dimmer)\n"
     'point X Y "label"         (draw a mark there for the user, only to show them where; also circle X Y R, '
     "arrow X1 Y1 X2 Y2, highlight X Y W H, clear)\n"
 )

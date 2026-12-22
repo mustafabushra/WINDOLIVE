@@ -10,7 +10,6 @@ records them. Networking to anything but loopback is blocked throughout.
 """
 
 import asyncio
-import io
 import json
 from pathlib import Path
 
@@ -197,7 +196,7 @@ def paused(ev):
 
 def wire(cfg, body, monkeypatch):
     """Run `body(client, created, planner)` against a Hub on loopback."""
-    from PIL import Image
+    import pictures
     from websockets.asyncio.client import connect
     from websockets.asyncio.server import serve
 
@@ -206,8 +205,6 @@ def wire(cfg, body, monkeypatch):
 
     planner = FakeProvider("scripted", [SCRIPT, LOOKED])
     monkeypatch.setattr("windolive.server.session.get_provider", lambda *_a, **_k: planner)
-    buf = io.BytesIO()
-    Image.new("RGB", (320, 200), "white").save(buf, "JPEG")
 
     async def run():
         async with serve(Hub(cfg).websocket, "127.0.0.1", 0, origins=[None], max_size=8 << 20) as server:
@@ -222,7 +219,7 @@ def wire(cfg, body, monkeypatch):
                     capture="app",
                     platform="macos",
                 )
-                await ws.send(HEADER.pack(1, 0.5, 1) + buf.getvalue())
+                await ws.send(HEADER.pack(1, 0.5, 1) + pictures.jpeg((320, 200), "white"))
                 created = await c.wait(lambda e: e["type"] == "session.created")
                 try:
                     return await body(c, created["data"], planner)

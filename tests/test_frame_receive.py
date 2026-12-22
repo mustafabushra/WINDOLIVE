@@ -5,10 +5,11 @@ import json
 from unittest.mock import patch
 
 import pytest
-from PIL import Image
+import pictures
 
 from windolive.capture import encode_jpeg
 from windolive.config import Config
+from windolive.picture import Picture
 from windolive.privacy import FrameGuard
 from windolive.server.session import HEADER, Session
 
@@ -27,10 +28,10 @@ def packet(seq, jpeg):
 
 
 def test_heartbeat_reuses_only_the_jpeg(session):
-    jpeg = encode_jpeg(Image.new("RGB", (160, 90), "blue"))
+    jpeg = encode_jpeg(pictures.plain((160, 90), "blue"))
     with (
         patch.object(session.clock, "now", side_effect=[10.0, 11.0]),
-        patch.object(Image, "open", wraps=Image.open) as decode,
+        patch.object(Picture, "from_jpeg", wraps=Picture.from_jpeg) as decode,
     ):
         session.media(packet(1, jpeg))
         session.media(packet(2, jpeg))
@@ -49,11 +50,11 @@ def test_heartbeat_reuses_only_the_jpeg(session):
 
 
 def test_only_consecutive_exact_matches_reuse_validation(session):
-    jpeg = encode_jpeg(Image.new("RGB", (32, 32)))
+    jpeg = encode_jpeg(pictures.plain((32, 32)))
     # A different JPEG comment can leave both the length and pixels unchanged.
     a = jpeg[:2] + b"\xff\xfe\x00\x03a" + jpeg[2:]
     b = jpeg[:2] + b"\xff\xfe\x00\x03b" + jpeg[2:]
-    with patch.object(Image, "open", wraps=Image.open) as decode:
+    with patch.object(Picture, "from_jpeg", wraps=Picture.from_jpeg) as decode:
         for seq, data in enumerate((a, a, b, a), 1):
             session.media(packet(seq, data))
     assert decode.call_count == 3
@@ -64,7 +65,7 @@ def test_only_consecutive_exact_matches_reuse_validation(session):
 
 
 def test_heartbeat_still_checks_header_and_current_privacy_mask(session):
-    jpeg = encode_jpeg(Image.new("RGB", (80, 60), "white"))
+    jpeg = encode_jpeg(pictures.plain((80, 60), "white"))
     session.media(packet(1, jpeg))
     with pytest.raises(ValueError, match="sequence"):
         session.media(packet(1, jpeg))
@@ -78,13 +79,13 @@ def test_heartbeat_still_checks_header_and_current_privacy_mask(session):
 
 
 def test_dropped_jpeg_is_not_reused(session):
-    jpeg = encode_jpeg(Image.new("RGB", (80, 60)))
+    jpeg = encode_jpeg(pictures.plain((80, 60)))
     # The guard has not learned this window size yet.
     session.frame_guard = FrameGuard([])
     session.media(packet(1, jpeg))
     assert session.frame_guard.held == 1 and session.ring.newest() is None
     session.frame_guard = None
-    with patch.object(Image, "open", wraps=Image.open) as decode:
+    with patch.object(Picture, "from_jpeg", wraps=Picture.from_jpeg) as decode:
         session.media(packet(2, jpeg))
     assert decode.call_count == 1
     assert session.ring.newest().changed

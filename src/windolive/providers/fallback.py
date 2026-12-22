@@ -4,6 +4,7 @@ the same company takes over for the rest of the run."""
 
 from __future__ import annotations
 
+import math
 import re
 import sys
 import time
@@ -24,6 +25,7 @@ _BUSY = re.compile(r"^HTTP (408|429|5\d\d) from |overloaded|RESOURCE_EXHAUSTED|U
 
 # After a switch, the chosen model gets another chance this many seconds later.
 RETRY_FIRST_AFTER_S = 300.0
+LIMIT_REST_MAX_S = 3 * 3600.0  # the longest a model over its limit is left alone
 
 
 def should_move_on(exc: Exception) -> bool:
@@ -57,9 +59,9 @@ class FallbackProvider:
         self._make = make
         self._clock = clock
         self._at = 0
-        self._switched_at: float | None = None
-        self._first = make(first)
-        self._current = self._first
+        self._rest: dict[int, tuple[float, int]] = {}  # model -> (left alone until, failures in a row)
+        self._current = make(first)
+        self._made: dict[int, Provider | None] = {0: self._current}
         # The brain reads the coordinate space once: a backup must use the same.
         self._space = coordinate_space(self._current)
         # Told once per switch: (model that failed, the one that took over,
@@ -74,20 +76,41 @@ class FallbackProvider:
     def __getattr__(self, attr: str) -> Any:
         return getattr(self._current, attr)
 
-    def _next(self) -> Provider | None:
-        while self._at + 1 < len(self._specs):
-            self._at += 1
+    def _provider(self, i: int) -> Provider | None:
+        """Model `i` of the list, None when it cannot be used here."""
+        if i not in self._made:
             try:
-                p = self._make(self._specs[self._at])
+                p = self._make(self._specs[i])
             except Exception as exc:  # noqa: BLE001 - no key, unknown vendor: try the next
-                note(f"backup {self._specs[self._at]} unavailable: {exc}")
-                continue
-            if coordinate_space(p) == self._space:
-                return p
+                note(f"backup {self._specs[i]} unavailable: {exc}")
+                p = None
+            self._made[i] = p if p is not None and coordinate_space(p) == self._space else None
+        return self._made[i]
+
+    def _resting(self, i: int) -> bool:
+        return self._clock() < self._rest.get(i, (0.0, 0))[0]
+
+    def _failed(self, i: int, why: str) -> None:
+        """Leave model `i` alone for a while. Asking one that is over its
+        limit again costs a second or more of every few jobs, so the wait
+        grows while it keeps saying so (a free daily limit lasts hours)."""
+        tries = self._rest.get(i, (0.0, 0))[1] + 1
+        wait = math.inf if why == "gone" else RETRY_FIRST_AFTER_S
+        if why == "limit":
+            wait = min(LIMIT_REST_MAX_S, RETRY_FIRST_AFTER_S * 4 ** (tries - 1))
+        self._rest[i] = (self._clock() + wait, tries)
+
+    def _next(self, tried: set[int]) -> int | None:
+        """The best model not tried this turn; one that is resting only when
+        nothing else is left."""
+        left = [i for i in range(len(self._specs)) if i not in tried and self._rest.get(i, (0.0, 0))[0] != math.inf]
+        for i in sorted(left, key=self._resting):
+            if self._provider(i) is not None:
+                return i
         return None
 
-    def _back_to_first(self) -> None:
-        self._current, self._at, self._switched_at = self._first, 0, None
+    def _use(self, i: int) -> None:
+        self._at, self._current = i, self._made[i]
 
     async def stream(
         self,
@@ -97,29 +120,40 @@ class FallbackProvider:
         tools: Sequence[ToolSpec] = (),
         max_tokens: int = 800,
     ) -> AsyncIterator[str]:
-        if self._switched_at is not None and self._clock() - self._switched_at >= RETRY_FIRST_AFTER_S:
-            note(f"trying {self._first.name} again")
-            self._back_to_first()
+        back = next((i for i in range(self._at) if not self._resting(i) and self._provider(i) is not None), None)
+        if back is not None:
+            self._use(back)
+            note(f"trying {self.name} again")
+        tried: set[int] = set()
+        switched: tuple[str, str] | None = None  # (the model that failed first, why)
         while True:
             said = False
+            tried.add(self._at)
             try:
                 async for text in self._current.stream(messages, images=images, tools=tools, max_tokens=max_tokens):
-                    said = True
+                    if not said:
+                        said = True
+                        self._rest.pop(self._at, None)
+                        if switched is not None and self.on_switch is not None:
+                            # Told once it answers: a second model that fails
+                            # too is not the one that took over.
+                            await self.on_switch(switched[0], self.name, switched[1])
                     yield text
                 return
             except Exception as exc:
                 if said or not should_move_on(exc):
                     raise
-                failed = self._current.name
-                nxt = self._next()
+                failed, why = self.name, _why(exc)
+                self._failed(self._at, why)
+                nxt = self._next(tried)
                 if nxt is None:
                     # Every model of the company failed this turn: the brain
                     # retries the turn once, from the chosen model again.
                     if len(self._specs) > 1:
                         note(f"{failed} failed too ({error_text(exc, limit=160)}); no other model left")
-                        self._back_to_first()
+                        self._rest.clear()
+                        self._use(0)
                     raise
-                note(f"{failed} failed ({error_text(exc, limit=160)}); switching to {nxt.name}")
-                self._current, self._switched_at = nxt, self._clock()
-                if self.on_switch is not None:
-                    await self.on_switch(failed, nxt.name, _why(exc))
+                switched = switched or (failed, why)
+                self._use(nxt)
+                note(f"{failed} failed ({error_text(exc, limit=160)}); switching to {self.name}")

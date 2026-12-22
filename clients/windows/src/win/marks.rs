@@ -3,7 +3,7 @@
 //! the brain gets. It is as big as what is on it, and goes by itself.
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 
 use windolive_client_core::marks::Mark;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -22,6 +22,8 @@ const TIMER_GONE: usize = 1;
 
 static LAYER: AtomicIsize = AtomicIsize::new(0);
 static MARKS: Mutex<Vec<Mark>> = Mutex::new(Vec::new());
+/// How long the marks stay when not as long as their kind does (0: as usual).
+static BRIEF_MS: AtomicU32 = AtomicU32::new(0);
 
 /// Makes the layer, hidden, on this (the UI) thread.
 pub fn create(instance: HINSTANCE) -> Result<(), String> {
@@ -64,6 +66,12 @@ pub fn create(instance: HINSTANCE) -> Result<(), String> {
 /// Adds `marks` to the screen; none takes them all away. From any thread.
 /// Without the app's windows (the command line client) nothing is drawn.
 pub fn show(marks: &[Mark]) {
+    show_for(marks, 0);
+}
+
+/// [`show`] for `ms` milliseconds (0: as long as their kind of mark stays).
+/// Brief marks never join lasting ones: they would take them along.
+pub fn show_for(marks: &[Mark], ms: u32) {
     let v = LAYER.load(Ordering::SeqCst);
     if v == 0 {
         return;
@@ -75,6 +83,10 @@ pub fn show(marks: &[Mark]) {
             }
             now.clear();
         }
+        if ms > 0 || BRIEF_MS.load(Ordering::SeqCst) > 0 {
+            now.clear();
+        }
+        BRIEF_MS.store(ms, Ordering::SeqCst);
         now.extend_from_slice(marks);
         let extra = now.len().saturating_sub(crate::marks::MAX_MARKS);
         now.drain(..extra);
@@ -174,7 +186,10 @@ fn redraw(h: HWND) {
         c.restore_alpha(&saved);
         dib.load(&c);
         ui::update_layered(h, &dib, p.rect.x as i32, p.rect.y as i32);
-        Some(p.stays_ms())
+        Some(match BRIEF_MS.load(Ordering::SeqCst) {
+            0 => p.stays_ms(),
+            ms => ms,
+        })
     });
     // SAFETY: our own window, on its thread.
     unsafe {

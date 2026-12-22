@@ -187,7 +187,7 @@ def test_a_missing_extra_is_explained(files, no_extra, capsys):
 def test_the_extra_stays_out_of_the_default_install():
     project = tomllib.loads((Path(__file__).parents[1] / "pyproject.toml").read_text(encoding="utf-8"))["project"]
     extra = {p.split("==")[0] for p in project["optional-dependencies"]["local-stt"]}
-    assert {"onnx-asr", "onnxruntime", "numpy"} <= extra
+    assert {"onnx-asr", "onnxruntime"} <= extra  # numpy is in the default install: picture.py needs it
     assert not extra & {p.split("==")[0] for p in project["dependencies"]}
 
 

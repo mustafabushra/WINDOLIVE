@@ -33,7 +33,7 @@ def finish(session, task, status, summary):
     async def run_once(_):
         return RunResult(status, summary=summary, turns=1)
 
-    brain = SimpleNamespace(run=run_once, cfg=SimpleNamespace(guide=False), said=[])
+    brain = SimpleNamespace(run=run_once, cfg=SimpleNamespace(guide=False), said=[], confirmed=[], refusals=[])
     return session.plan(brain, task)
 
 

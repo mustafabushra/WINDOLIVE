@@ -12,10 +12,9 @@ from __future__ import annotations
 
 import asyncio
 import json
-from io import BytesIO
 
 import pytest
-from PIL import Image
+import pictures
 
 from brain_host import as_brain_host
 from windolive.config import Config
@@ -41,9 +40,7 @@ class Planner:
 
 
 def jpeg(color):
-    buf = BytesIO()
-    Image.new("RGB", (128, 96), color).save(buf, "JPEG")
-    return buf.getvalue()
+    return pictures.jpeg((128, 96), color)
 
 
 async def send(ws, kind, **data):
