@@ -165,6 +165,10 @@ jobs:
             none) gh release create "$TAG" dist/* --draft --verify-tag "${how[@]}" --title "WINDOLIVE $TAG" ;;
             *)
               if [ "$GITHUB_EVENT_NAME" = release ]; then gh release upload "$TAG" dist/* --clobber
-              else echo "::error::$TAG is already published; not uploading"; exit 1; fi
+              # Publishing from the GitHub page starts two runs: this one for
+              # the tag and one for the release, which uploads. Nothing is
+              # uploaded here, and it is not a failure (0.9.14: the red run
+              # beside a good release read as a broken one).
+              else echo "::notice::$TAG is already published: this run uploads nothing, the run for the release event does"; fi
               ;;
           esac

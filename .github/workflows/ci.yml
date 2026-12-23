@@ -111,6 +111,26 @@ jobs:
         run: |
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component clippy --no-self-update
           rustup target add x86_64-pc-windows-msvc --toolchain "$RUST_TOOLCHAIN"
+      # The browser extension is tested in a real browser. Chrome and Edge no
+      # longer load an extension from a folder by a switch, so the tests use
+      # the build Google publishes for tests, pinned by version and SHA-256.
+      - name: Chrome for Testing (pinned) and the extension's bridge
+        env:
+          CFT_VERSION: "158.0.8127.88"
+          CFT_SHA256_WIN: fda73ca9ffc7f02c5c85165cb472152540a76a7cecd8ec11314ea781e4454109
+          CFT_SHA256_LINUX: 59e3b43f8b3aaa292238fbdcfb36a93127debd53e212510dcdc2cc8812b4b57e
+        run: |
+          if [ "$RUNNER_OS" = "Windows" ]; then plat=win64; want=$CFT_SHA256_WIN; exe=chrome.exe; else plat=linux64; want=$CFT_SHA256_LINUX; exe=chrome; fi
+          dir="$RUNNER_TEMP/chrome-for-testing"
+          mkdir -p "$dir"
+          curl -fsSL --retry 3 -o "$dir/chrome.zip" "https://storage.googleapis.com/chrome-for-testing-public/$CFT_VERSION/$plat/chrome-$plat.zip"
+          echo "$want  $dir/chrome.zip" | sha256sum -c -
+          python -c "import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])" "$dir/chrome.zip" "$dir"
+          chrome="$dir/chrome-$plat/$exe"
+          if [ "$RUNNER_OS" = "Windows" ]; then chrome="$(cygpath -w "$chrome")"; else chmod -R +x "$dir/chrome-$plat"; fi
+          [ -f "$chrome" ] || { echo "no browser at $chrome"; exit 1; }
+          echo "WINDOLIVE_CHROME_FOR_TESTING=$chrome" >> "$GITHUB_ENV"
+          rustup run "$RUST_TOOLCHAIN" cargo build --locked --manifest-path clients/Cargo.toml -p windolive-page-bridge
       - name: Clippy (warnings are errors) and every client test, end to end with the real brain
         if: runner.os != 'Windows'
         run: make ci-rust

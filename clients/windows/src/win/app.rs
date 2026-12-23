@@ -500,6 +500,9 @@ fn start() -> Result<(), String> {
         let shots = std::env::var_os("WINDOLIVE_APP_SHOTS").is_some();
         if !shots {
             let _ = jobs.send(Job::Warm);
+            // Listens for the browser extension from the start: it asks for the app
+            // every half minute, so the page is known by the first request.
+            crate::win::listen_for_pages();
             start_update_checks();
             prepare_speech(false);
         }

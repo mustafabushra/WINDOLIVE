@@ -1,0 +1,12 @@
+{
+  "manifest_version": 3,
+  "name": "Windolive page reader",
+  "short_name": "Windolive",
+  "version": "0.9.15",
+  "description": "Lets the Windolive app on this computer read the buttons and fields of the page you are on, and press or fill them when you ask.",
+  "minimum_chrome_version": "116",
+  "permissions": ["nativeMessaging", "scripting", "alarms"],
+  "host_permissions": ["<all_urls>"],
+  "background": { "service_worker": "background.js" },
+  "incognito": "not_allowed"
+}

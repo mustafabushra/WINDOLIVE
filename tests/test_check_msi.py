@@ -327,6 +327,6 @@ def test_the_build_links_the_c_runtime_in_and_checks_the_client():
     assert "-C target-feature=+crt-static" in flags
     copied = script.index('-Destination (Join-Path $Stage "bin")')
     check = script.index('check_msi.py") imports (Join-Path $Stage "bin\\$Exe")')
-    assert 'foreach ($Exe in @("windolive-windows.exe", "windolive-app.exe"))' in script
+    assert 'foreach ($Exe in @("windolive-windows.exe", "windolive-app.exe", "windolive-page-bridge.exe"))' in script
     assert copied < check < script.index("4/4 MSI")
     assert 'throw "$Exe needs a Visual C++ runtime DLL' in script[check:]

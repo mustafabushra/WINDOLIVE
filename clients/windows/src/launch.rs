@@ -443,6 +443,12 @@ pub fn save_keys(exe: &str) -> Option<&'static [&'static str]> {
     }
 }
 
+/// A browser the Windolive extension runs in: its pages can be read from
+/// inside. Chrome and Edge are the two the installer registers the bridge for.
+pub fn page_browser(exe: &str) -> bool {
+    ["chrome.exe", "msedge.exe"].iter().any(|b| exe.eq_ignore_ascii_case(b))
+}
+
 /// A program for writing, where Return on its page is a new line and never
 /// sends: the only kind `type #N` may write into with keys (`win/ax.rs`).
 pub fn writes(exe: &str) -> bool {

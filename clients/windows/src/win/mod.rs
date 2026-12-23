@@ -70,13 +70,56 @@ pub fn find_target(name: &str) -> Result<TargetBinding, String> {
     )
 }
 
+/// The pages of the browsers whose Windolive extension connected, for the
+/// life of the process. None when the loopback or the data folder refused:
+/// pages are then read by UI Automation alone, as before the extension.
+fn pages() -> Option<std::sync::Arc<windolive_client_core::page::PageServer>> {
+    static PAGES: std::sync::OnceLock<Option<std::sync::Arc<windolive_client_core::page::PageServer>>> =
+        std::sync::OnceLock::new();
+    PAGES
+        .get_or_init(|| {
+            let file = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
+                .join("Windolive")
+                .join("page-bridge.txt");
+            windolive_client_core::page::PageServer::start(&file)
+                .ok()
+                .map(std::sync::Arc::new)
+        })
+        .clone()
+}
+
+/// Starts listening for the browser extension, if not yet.
+pub fn listen_for_pages() {
+    let _ = pages();
+}
+
+/// UI Automation, with what the extension reads inside a Chrome or Edge page.
+fn paged(
+    ax: Box<dyn windolive_client_core::backend::Accessibility>,
+) -> Box<dyn windolive_client_core::backend::Accessibility> {
+    match pages() {
+        Some(pages) => Box::new(windolive_client_core::page::PagedAx::new(
+            ax,
+            pages,
+            Box::new(|target| {
+                probe::image_path(target.pid).is_some_and(|p| {
+                    std::path::Path::new(&p)
+                        .file_name()
+                        .is_some_and(|n| crate::launch::page_browser(&n.to_string_lossy()))
+                })
+            }),
+        )),
+        None => ax,
+    }
+}
+
 /// Capture, UI Automation, input and the process probe. `target` is the
 /// bound instance in Private mode; None for full screen.
 pub fn backends(target: Option<TargetBinding>, background: bool) -> Result<Backends, String> {
     launch::warm();
     Ok(Backends {
         capture: Box::new(capture::WinCapture::new(target)?),
-        ax: Box::new(ax::WinAx::new(background)?),
+        ax: paged(Box::new(ax::WinAx::new(background)?)),
         input: Box::new(input::WinInput::default()),
         probe: Box::new(probe::WinProbe),
     })
