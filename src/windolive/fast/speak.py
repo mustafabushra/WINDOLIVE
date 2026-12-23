@@ -220,6 +220,9 @@ def step(line: str | Command, ar: bool) -> str:
             what = what.rpartition("/")[2]
             verb = ("نقل", "move") if action == "move_files" else ("نسخ", "copy")
             return f"{verb[0]} «{what}» إلى {place}" if ar else f"{verb[1]} “{what}” to {place}"
+        if action == "undelete":
+            what = clean(str(p.args["text"]))
+            return f"استرجاع «{what}» من سلة المحذوفات" if ar else f"bring “{what}” back from the Recycle Bin"
         if action == "delete_files":
             what = clean(str(p.args["text"]).rpartition("/")[2])
             return f"حذف «{what}» (إلى سلة المحذوفات)" if ar else f"delete “{what}” (to the Recycle Bin)"
@@ -286,6 +289,11 @@ def _steps(lines, ar: bool) -> list[str]:
         except Exception:  # noqa: BLE001 - a line nobody can put in words is left out of a sentence
             continue
     return list(dict.fromkeys(out))[:4]
+
+
+def steps(lines, ar: bool) -> list[str]:
+    """The lines that ran, in the words the bar shows for them."""
+    return _steps(lines, ar)
 
 
 def so_far(done, left, ar: bool, rest_unknown: bool = False) -> str:

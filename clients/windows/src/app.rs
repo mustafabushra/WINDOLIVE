@@ -1042,7 +1042,7 @@ pub const PROBLEM_OTHER: &str =
     "Something went wrong. The details are in the fault log (right-click the icon by the clock).";
 
 /// The client's own refusals, by the code they begin with.
-pub const REFUSALS: [(&str, &str); 31] = [
+pub const REFUSALS: [(&str, &str); 39] = [
     (
         "bad_command: interrupted by the user",
         "You moved the mouse or pressed a key, so I stopped.",
@@ -1094,8 +1094,18 @@ pub const REFUSALS: [(&str, &str); 31] = [
     ("radio_none", "This PC has no Bluetooth that Windows can switch."),
     ("radio", "Windows did not switch Bluetooth."),
     ("bin:", "Windows did not empty the Recycle Bin."),
+    ("bin_missing", "Nothing in the Recycle Bin has that name."),
+    (
+        "bin_choose",
+        "Several things in the Recycle Bin have that name. Open the Recycle Bin and pick the one you want.",
+    ),
+    ("bin_failed", "Windows did not bring it back from the Recycle Bin."),
     ("icons", "Windows did not change the desktop icons."),
     ("save_exists", "A file with that name is there already, so it was kept."),
+    (
+        "save_folder",
+        "A folder there has that name. Say another name for the file.",
+    ),
     (
         "save_",
         "The document is not saved yet. Look whether the program is asking you something.",
@@ -1110,6 +1120,16 @@ pub const REFUSALS: [(&str, &str); 31] = [
     ("taskbar_click", "I do not click taskbar icons by guessing."),
     ("folder_exists", "Something with that name is there already."),
     ("teach", "Teach mode did not start. Try it from the icon by the clock."),
+    (
+        "stale_target",
+        "The screen changed before I pressed, so I pressed nothing.",
+    ),
+    ("field_no_text", "The box did not take the text."),
+    (
+        "bad_command: element has no",
+        "That thing on the screen cannot be pressed.",
+    ),
+    ("uia:", "The program did not accept the press."),
 ];
 
 /// A raw error in words the person can act on, or the error itself when

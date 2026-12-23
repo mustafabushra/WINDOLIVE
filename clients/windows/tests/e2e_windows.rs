@@ -713,7 +713,18 @@ fn a_folder_is_deleted_by_its_name_to_the_recycle_bin() {
     }
     assert!(b.input.window("delete_files", "Desktop").is_err());
     assert!(kept.exists() && desktop.exists());
+    // "Bring it back from the Recycle Bin": by its name, to where it was,
+    // with what was in it (0.9.14 on a real PC: a right click by guessing).
+    let start = Instant::now();
+    let back = b.input.window("undelete", &name);
+    eprintln!("undelete by name: {back:?} in {} ms", start.elapsed().as_millis());
+    let there = gone.join("a.txt").exists();
+    let again = b.input.window("undelete", &name);
+    let _ = std::fs::remove_dir_all(&gone);
     let _ = std::fs::remove_dir_all(&kept);
+    assert_eq!(back.unwrap(), "files-undelete");
+    assert!(there, "the folder and its file are back on the desktop");
+    assert!(again.unwrap_err().starts_with("bin_missing"));
 }
 
 /// "Move X from the desktop to Downloads": that one, whatever is in front,
@@ -1507,6 +1518,17 @@ fn a_document_is_saved_by_name() {
     );
     let there = file.exists();
     let again = b.input.window("save_as", &line);
+    // 0.9.14 on a real PC: the name was a folder's name, so the Save as
+    // window opened that folder and stayed open. Now nothing is opened.
+    let folder = desktop.join(format!("مجلد {}", std::process::id()));
+    std::fs::create_dir(&folder).unwrap();
+    let taken = b
+        .input
+        .window("save_as", &format!("Desktop/مجلد {}", std::process::id()));
+    let left_open = win::window::list()
+        .first()
+        .is_some_and(|(_, w)| w.title.to_lowercase().starts_with("save as"));
+    let _ = std::fs::remove_dir(&folder);
     let _ = b.input.window("close", "Notepad");
     let _ = app.kill();
     let _ = app.wait();
@@ -1514,6 +1536,8 @@ fn a_document_is_saved_by_name() {
     assert_eq!(saved.unwrap(), "save-as", "{:?}", win::window::list());
     assert!(there);
     assert!(again.unwrap_err().starts_with("save_exists"));
+    assert!(taken.unwrap_err().starts_with("save_folder"));
+    assert!(!left_open, "a Save as window was left open");
 }
 
 /// 0.9.13 on a real PC: an Arabic sentence came out of Notepad with letters
@@ -2011,4 +2035,227 @@ fn the_start_menu_is_closed_and_nothing_else_is_touched() {
     assert_eq!(b.input.window("minimize", "Start").unwrap(), "start-close");
     assert!(!win::window::start_open());
     assert!(unsafe { IsWindow(Some(main)) }.as_bool());
+}
+
+/// A copy of the extension with the public key of id.pub.pem in its
+/// manifest, as the installer ships it: that key gives it the id the bridge
+/// lets in, whatever folder it is loaded from.
+fn keyed_extension(source: &std::path::Path, into: &std::path::Path) -> PathBuf {
+    let dir = into.join("extension");
+    std::fs::create_dir_all(&dir).unwrap();
+    for f in ["background.js", "page.js"] {
+        std::fs::copy(source.join(f), dir.join(f)).unwrap();
+    }
+    let key: String = std::fs::read_to_string(source.join("id.pub.pem"))
+        .unwrap()
+        .lines()
+        .filter(|l| !l.starts_with("-----"))
+        .map(str::trim)
+        .collect();
+    let marker = "\"manifest_version\": 3,";
+    let manifest = std::fs::read_to_string(source.join("manifest.json")).unwrap();
+    assert!(manifest.contains(marker));
+    std::fs::write(
+        dir.join("manifest.json"),
+        manifest.replacen(marker, &format!("{marker}\n  \"key\": \"{key}\","), 1),
+    )
+    .unwrap();
+    dir
+}
+
+/// Takes the test's native messaging entries out of the registry again.
+struct BridgeKeys(Vec<String>);
+impl Drop for BridgeKeys {
+    fn drop(&mut self) {
+        for k in &self.0 {
+            let _ = Command::new("reg").args(["delete", k, "/f"]).output();
+        }
+    }
+}
+
+/// The whole path of the browser extension on a real Windows desktop: a
+/// Chrome for Testing with the extension loaded, the bridge it starts, the
+/// app's page server, UI Automation's tree with the page put in, and a field
+/// filled and a button pressed inside the page. (Chrome and Edge themselves
+/// no longer load an extension from a folder by a switch, so the test uses
+/// the build Google publishes for tests: the same browser otherwise.)
+#[test]
+fn a_page_is_read_and_filled_from_inside_the_browser() {
+    if !enabled() {
+        return;
+    }
+    let Some(chrome) = std::env::var_os("WINDOLIVE_CHROME_FOR_TESTING") else {
+        eprintln!("skipped: set WINDOLIVE_CHROME_FOR_TESTING to a Chrome for Testing chrome.exe");
+        return;
+    };
+    win::init().unwrap();
+    let root = repo();
+    let bridge = root.join("clients/target/debug/windolive-page-bridge.exe");
+    assert!(
+        bridge.exists(),
+        "build the bridge first: cargo build -p windolive-page-bridge"
+    );
+    let dir = std::env::temp_dir().join(format!("windolive-ext-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let host = dir.join("com.windolive.page.json");
+    std::fs::write(
+        &host,
+        serde_json::json!({
+            "name": "com.windolive.page",
+            "description": "Windolive (test)",
+            "path": bridge,
+            "type": "stdio",
+            "allowed_origins": ["chrome-extension://haafabecnnkbecdkjgloddhlodjhjadi/"],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    // Where a Chromium, a Chrome for Testing and a Chrome look for it.
+    let keys = BridgeKeys(
+        ["Chromium", r"Google\Chrome for Testing", r"Google\Chrome"]
+            .iter()
+            .map(|b| format!(r"HKCU\Software\{b}\NativeMessagingHosts\com.windolive.page"))
+            .collect(),
+    );
+    for k in &keys.0 {
+        let out = Command::new("reg")
+            .args(["add", k, "/ve", "/t", "REG_SZ", "/d"])
+            .arg(&host)
+            .arg("/f")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{k}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+    // The app's side listens before the browser starts.
+    win::listen_for_pages();
+    let extension = keyed_extension(&root.join("clients/chrome-extension"), &dir);
+    let page = root.join("clients/chrome-extension/test/fixture.html");
+    let _browser = Proc(
+        Command::new(&chrome)
+            .arg(format!("--user-data-dir={}", dir.join("profile").display()))
+            .arg(format!("--load-extension={}", extension.display()))
+            .arg(format!("--disable-extensions-except={}", extension.display()))
+            .args([
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--window-size=1100,800",
+                "--window-position=40,40",
+            ])
+            .arg(format!("file:///{}", page.display().to_string().replace('\\', "/")))
+            .stdin(Stdio::null())
+            .spawn()
+            .expect("Chrome for Testing"),
+    );
+    let until = Instant::now() + Duration::from_secs(90);
+    let target = loop {
+        match win::find_target("chrome") {
+            Ok(t) => break t,
+            Err(e) if Instant::now() > until => panic!("the browser did not show a window: {e}"),
+            Err(_) => std::thread::sleep(Duration::from_millis(300)),
+        }
+    };
+    let mut b = win::backends(Some(target), false).unwrap();
+    let (region, frame) = ([0.0, 0.0, 4000.0, 3000.0], [4000u32, 3000u32]);
+    // Only the page says what a field's placeholder is: UI Automation's
+    // nodes carry none. So a placeholder in the table is the page's word.
+    let until = Instant::now() + Duration::from_secs(120);
+    let table = loop {
+        let tree = b.ax.tree(target, region, frame).unwrap();
+        let (table, _) = privacy::element_table(&tree, target, frame);
+        if table.iter().any(|e| e.placeholder.as_deref() == Some("مدينة المغادرة")) {
+            break table;
+        }
+        if Instant::now() > until {
+            panic!(
+                "the page never came through the extension; UI Automation read: {:?}",
+                table
+                    .iter()
+                    .map(|e| (&e.role, &e.title, &e.label, e.x, e.y, e.w, e.h))
+                    .collect::<Vec<_>>()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    };
+    let named = |t: &[AxElement], role: &str, name: &str| -> AxElement {
+        t.iter()
+            .find(|e| e.role == role && (e.title.as_deref() == Some(name) || e.label.as_deref() == Some(name)))
+            .unwrap_or_else(|| {
+                panic!(
+                    "no {role} {name} in {:?}",
+                    t.iter().map(|e| (&e.role, &e.title, &e.label)).collect::<Vec<_>>()
+                )
+            })
+            .clone()
+    };
+    eprintln!(
+        "page controls: {:?}",
+        table
+            .iter()
+            .map(|e| (&e.role, &e.title, &e.label, e.x, e.y))
+            .collect::<Vec<_>>()
+    );
+    // The browser's own controls are still UI Automation's: more than the page is there.
+    assert!(
+        table.iter().any(|e| e.page.is_none() && e.role != "window"),
+        "no browser controls left: {table:?}"
+    );
+    // The password box and what is in it are nowhere.
+    assert!(!format!("{table:?}").contains("hunter2"));
+    assert!(!table.iter().any(|e| e.label.as_deref() == Some("كلمة السر")));
+    assert!(!table.iter().any(|e| e.title.as_deref() == Some("تحت الغطاء")));
+
+    assert_eq!(
+        b.ax.act(
+            target,
+            &named(&table, "field", "من"),
+            &AxAction::Insert("الرياض".into())
+        ),
+        Ok("page-insert")
+    );
+    assert_eq!(
+        b.ax.act(target, &named(&table, "field", "إلى"), &AxAction::Insert("جدة".into())),
+        Ok("page-insert")
+    );
+    assert_eq!(
+        b.ax.act(
+            target,
+            &named(&table, "field", "اسم المسافر"),
+            &AxAction::Insert("سامي".into())
+        ),
+        Ok("page-insert")
+    );
+    assert_eq!(
+        b.ax.act(target, &named(&table, "button", "ابحث"), &AxAction::Press),
+        Ok("page-press")
+    );
+    // The browser's own bar is still acted on by UI Automation, not by the page.
+    let tree = b.ax.tree(target, region, frame).unwrap();
+    let (after, _) = privacy::element_table(&tree, target, frame);
+    assert!(
+        after
+            .iter()
+            .any(|e| e.role == "text" && e.title.as_deref() == Some("بحث: الرياض > جدة")),
+        "the search did not run with what was filled in: {:?}",
+        after
+            .iter()
+            .filter(|e| e.role == "text")
+            .map(|e| &e.title)
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(named(&after, "field", "من").value.as_deref(), Some("الرياض"));
+    // The field that keeps its own state kept the text after losing the focus.
+    assert_eq!(named(&after, "field", "اسم المسافر").value.as_deref(), Some("سامي"));
+    // A control found by a pointer click sits where the page said: the
+    // field's rectangle is inside the browser window's.
+    let from = named(&after, "field", "من");
+    let window = win::window::list()
+        .into_iter()
+        .find(|(_, w)| w.exe.eq_ignore_ascii_case("chrome.exe"));
+    eprintln!("field at {:?}, window {:?}", (from.x, from.y, from.w, from.h), window);
+    assert!(
+        from.w > 20 && from.h > 10 && from.x >= 40 && from.y >= 40 && from.x < 1140 && from.y < 840,
+        "{from:?}"
+    );
+    drop(keys);
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -1,0 +1,7 @@
+{
+  "name": "com.windolive.page",
+  "description": "Windolive: carries the Windolive extension's messages to the Windolive app on this computer",
+  "path": "..\\bin\\windolive-page-bridge.exe",
+  "type": "stdio",
+  "allowed_origins": ["chrome-extension://haafabecnnkbecdkjgloddhlodjhjadi/"]
+}

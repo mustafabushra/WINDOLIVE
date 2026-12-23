@@ -215,6 +215,18 @@ def target_of(app: catalog.App) -> Target | None:
     return Target(name, app.lines[0])
 
 
+def windows_named(text: str) -> set[str]:
+    """The windows of every known app or folder the text names, lower case:
+    what a request may mean by "close Chrome and the notepad"."""
+    f, out = clean(text).folded, set()
+    for i in range(len(f)):
+        for j in range(i + 1, min(len(f), i + 3) + 1):
+            app = _named(f[i:j])
+            if app is not None and (t := target_of(app)) is not None and t.window:
+                out.add(t.window.lower())
+    return out
+
+
 def _named(words: list[str]) -> catalog.App | None:
     """The app or folder exactly named by `words` (no near spelling: these
     commands close and hide things)."""
@@ -259,11 +271,19 @@ def match_all_but(w: Words, key: str) -> Plan | None:
     )
 
 
+_OF = _f("حقت حق حقه تبع تبعت بتاع بتاعت بتاعه")
+_NOW = _f("حاليا الحين الان هسه دحين دلوقتي الحالي now")
+
+
 def _raw_name(w: Words, start: int, end: int) -> str:
     """A program's name as said, for the client to look up; "" when these
     words are not a program's name."""
-    while start < end and w.folded[start] in _OBJECTS | _LINKS:
+    # "كبر الشاشة حقت الملقن", "افتح السبورة حاليا": whose window, and when,
+    # are not part of its name (0.9.14 live test).
+    while start < end and w.folded[start] in _OBJECTS | _LINKS | _OF:
         start += 1
+    while end > start and w.folded[end - 1] in _NOW:
+        end -= 1
     words = w.folded[start:end]
     if not words or len(words) > MAX_NAME_WORDS:
         return ""
@@ -605,6 +625,9 @@ def match_pc(w: Words, key: str) -> Plan | None:
     if what := named.deletes(w):
         said = f"حذف «{what.rpartition('/')[2]}» (إلى سلة المحذوفات)"
         return Plan((f"window delete_files {quote(what)}",), said, kind="files", id="delete_files", key=key)
+    if what := named.restores(w):
+        said = f"استرجاع «{what}» من سلة المحذوفات"
+        return Plan((f"window undelete {quote(what)}",), said, kind="files", id="undelete", key=key)
     if (radio := files.bluetooth(w.folded)) is not None:
         action, there = radio
         lines = ('open "bluetooth settings"', SETTLE) if there else ()

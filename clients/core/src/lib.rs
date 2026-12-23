@@ -15,6 +15,7 @@ pub mod lines;
 pub mod marks;
 pub mod media;
 pub mod owner;
+pub mod page;
 pub mod plan;
 pub mod privacy;
 pub use windolive_protocol as protocol;

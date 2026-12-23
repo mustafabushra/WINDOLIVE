@@ -376,7 +376,7 @@ mod tests {
     #[test]
     fn typed_text_never_reaches_the_file() {
         let l = line(&e("10:00:00", Kind::Step(Outcome::Done), "كتابة: كلمة السر 1234"));
-        assert!(!l.contains("1234") && l.contains("كتابة: ("), "{l}");
+        assert!(!l.contains("1234") && l.contains("كتابة نص ("), "{l}");
         let l = line(&e("10:00:00", Kind::Step(Outcome::Failed), "Type my secret"));
         assert!(!l.contains("secret"), "{l}");
     }

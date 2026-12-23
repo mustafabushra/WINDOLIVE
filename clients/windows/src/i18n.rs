@@ -518,6 +518,32 @@ const TABLE: &[(&str, &str)] = &[
     ),
     ("No open window has that name.", "ما فيه نافذة مفتوحة بهذا الاسم."),
     (
+        "Nothing in the Recycle Bin has that name.",
+        "ما فيه شي بهذا الاسم في سلة المحذوفات.",
+    ),
+    (
+        "Several things in the Recycle Bin have that name. Open the Recycle Bin and pick the one you want.",
+        "فيه أكثر من واحد بهذا الاسم في سلة المحذوفات. افتح السلة واختر اللي تبغاه.",
+    ),
+    (
+        "Windows did not bring it back from the Recycle Bin.",
+        "ويندوز ما رجّعه من سلة المحذوفات.",
+    ),
+    (
+        "A folder there has that name. Say another name for the file.",
+        "فيه مجلد بنفس الاسم هناك. قل اسم ثاني للملف.",
+    ),
+    (
+        "The screen changed before I pressed, so I pressed nothing.",
+        "الشاشة تغيّرت قبل ما أضغط، فما ضغطت شي.",
+    ),
+    ("The box did not take the text.", "الخانة ما أخذت النص."),
+    (
+        "That thing on the screen cannot be pressed.",
+        "هذا الشي في الشاشة ما ينضغط.",
+    ),
+    ("The program did not accept the press.", "البرنامج ما قبل الضغطة."),
+    (
         "The window did not change. It may be asking you something.",
         "النافذة ما تغيّرت. يمكن تسألك عن شي.",
     ),

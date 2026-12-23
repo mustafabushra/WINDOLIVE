@@ -1,0 +1,14 @@
+# The program a browser starts for the Windolive extension (native messaging):
+# it carries the extension's messages to the Windolive app on this computer
+# and back, and nothing else. Standard library only.
+[package]
+name = "windolive-page-bridge"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "windolive-page-bridge"
+path = "src/main.rs"

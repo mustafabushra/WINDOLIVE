@@ -651,6 +651,10 @@ pub fn describe_line(line: &str) -> String {
             let what = what.rsplit_once('/').map_or(what, |(_, n)| n);
             format!("delete {what:?} to the Recycle Bin")
         }
+        "window" if nums.first() == Some(&"undelete") => {
+            let what = rest.split_once(' ').map_or("", |(_, w)| w).trim().trim_matches('"');
+            format!("bring {what:?} back from the Recycle Bin")
+        }
         "window" if nums.first() == Some(&"empty_bin") => "empty the Recycle Bin".into(),
         "window" if nums.first() == Some(&"save_as") => rest.replacen("save_as", "save the file as", 1),
         "window" if nums.first() == Some(&"hide_icons") => "hide the desktop icons".into(),

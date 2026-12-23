@@ -61,6 +61,7 @@ pub fn spot(action: WindowAction, f: &Frame) -> Option<(i32, i32)> {
         | WindowAction::MoveFiles
         | WindowAction::CopyFiles
         | WindowAction::DeleteFiles
+        | WindowAction::Undelete
         | WindowAction::EmptyBin
         | WindowAction::RecordStart
         | WindowAction::RecordStop

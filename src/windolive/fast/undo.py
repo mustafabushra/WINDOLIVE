@@ -75,6 +75,9 @@ def _reverse(line: str) -> str | None:
             return "window undo_files"  # asked about first (safety/gate.py)
         if action in ("hide_icons", "show_icons"):
             return "window show_icons" if action == "hide_icons" else "window hide_icons"
+        if action == "delete_files":
+            # It is in the Recycle Bin, and Windows puts it back by its name.
+            return f"window undelete {quote(name.rpartition('/')[2])}"
         if action == "record_start":
             return "window record_stop"
         if action in LEVEL_ACTIONS:

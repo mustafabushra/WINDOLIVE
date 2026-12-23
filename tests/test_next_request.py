@@ -19,6 +19,9 @@ def requests(monkeypatch, tmp_path, steps, *, owner=True, modes=None, **cfg):
     for name in ("OPENAI_API_KEY", "OPENROUTER_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY"):
         monkeypatch.delenv(name, raising=False)
     NoNetwork(monkeypatch)
+    # Never this computer's own memory: an answer kept from one run ("the
+    # second profile", twice) would be used in the next and nothing asked.
+    cfg.setdefault("memory", False)
     out = []
 
     async def go():

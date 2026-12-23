@@ -92,12 +92,24 @@
       </Component>
     </StandardDirectory>
 
+    <!-- Native messaging: Chrome and Edge start bin\windolive-page-bridge.exe
+         for the Windolive extension, and for no other, by the file named
+         here. Removed with the app. -->
+    <Component Id="ChromeBridge" Directory="INSTALLFOLDER" Guid="7C0E2B4E-5D4B-4B55-9B1F-3E0B2C5E7A11">
+      <RegistryValue Root="HKLM" Key="Software\Google\Chrome\NativeMessagingHosts\com.windolive.page" Type="string" Value="[INSTALLFOLDER]browser\com.windolive.page.json" KeyPath="yes" />
+    </Component>
+    <Component Id="EdgeBridge" Directory="INSTALLFOLDER" Guid="A3D6F1C2-8E47-4D0A-B6C9-52F7E1D4C8B3">
+      <RegistryValue Root="HKLM" Key="Software\Microsoft\Edge\NativeMessagingHosts\com.windolive.page" Type="string" Value="[INSTALLFOLDER]browser\com.windolive.page.json" KeyPath="yes" />
+    </Component>
+
     <Feature Id="Main" Title="Windolive" Level="1">
       <ComponentGroupRef Id="Staged" />
       <ComponentRef Id="PathEntry" />
       <ComponentRef Id="StartMenuEntry" />
       <ComponentRef Id="DesktopOffered" />
       <ComponentRef Id="DesktopEntry" />
+      <ComponentRef Id="ChromeBridge" />
+      <ComponentRef Id="EdgeBridge" />
     </Feature>
 
     <!-- License, progress and a last page. The last page names the folder,

@@ -20,7 +20,7 @@
   Both msiexec logs are written next to the MSI.
 
 .EXAMPLE
-  pwsh clients/windows/packaging/check-msi.ps1 -Msi clients/windows/packaging/out/Windolive-0.9.14-x64.msi
+  pwsh clients/windows/packaging/check-msi.ps1 -Msi clients/windows/packaging/out/Windolive-0.9.15-x64.msi
 #>
 param(
   [Parameter(Mandatory = $true)] [string] $Msi,
@@ -69,9 +69,31 @@ if ($Entry.Publisher -ne "Windolive") { throw "Apps and features: publisher '$($
 if (-not ($Entry.UninstallString -match "MsiExec\.exe")) { throw "Apps and features: no uninstall command ($($Entry.UninstallString))" }
 Write-Host "Apps and features: $($Entry.DisplayName) $($Entry.DisplayVersion)"
 
-foreach ($f in @("windolive.cmd", "windolive-brain.cmd", "bin\windolive-brain.cmd", "bin\windolive-windows.exe", "bin\windolive-app.exe", "brain\python\python.exe", "LICENSE.txt")) {
+foreach ($f in @("windolive.cmd", "windolive-brain.cmd", "bin\windolive-brain.cmd", "bin\windolive-windows.exe", "bin\windolive-app.exe", "bin\windolive-page-bridge.exe", "browser\com.windolive.page.json", "browser\extension\manifest.json", "browser\extension\background.js", "browser\extension\page.js", "brain\python\python.exe", "LICENSE.txt")) {
   if (-not (Test-Path -LiteralPath (Join-Path $InstallDir $f))) { throw "missing after install: $f" }
 }
+
+# The browser bridge: Chrome and Edge are told of one file, the file names a
+# program that is there, and lets in the one extension that was installed
+# beside it (its id is the SHA-256 of the key in its manifest, in a to p).
+$HostFile = Join-Path $InstallDir "browser\com.windolive.page.json"
+foreach ($Key in @("HKLM:\SOFTWARE\Google\Chrome\NativeMessagingHosts\com.windolive.page", "HKLM:\SOFTWARE\Microsoft\Edge\NativeMessagingHosts\com.windolive.page")) {
+  $Registered = (Get-ItemProperty -LiteralPath $Key -ErrorAction Stop)."(default)"
+  if ($Registered -ne $HostFile) { throw "$Key names '$Registered', expected $HostFile" }
+}
+$HostJson = Get-Content -LiteralPath $HostFile -Raw | ConvertFrom-Json
+if ($HostJson.name -ne "com.windolive.page" -or $HostJson.type -ne "stdio") { throw "browser bridge file: name or type is wrong" }
+$BridgeExe = [IO.Path]::GetFullPath((Join-Path (Split-Path -Parent $HostFile) $HostJson.path))
+if ($BridgeExe -ne (Join-Path $InstallDir "bin\windolive-page-bridge.exe")) { throw "browser bridge file names $BridgeExe" }
+$ExtKey = (Get-Content -LiteralPath (Join-Path $InstallDir "browser\extension\manifest.json") -Raw | ConvertFrom-Json).key
+$Sha = [Security.Cryptography.SHA256]::Create().ComputeHash([Convert]::FromBase64String($ExtKey))
+$ExtId = -join ($Sha[0..15] | ForEach-Object { [char](97 + ($_ -shr 4)); [char](97 + ($_ -band 15)) })
+if (@($HostJson.allowed_origins) -notcontains "chrome-extension://$ExtId/") { throw "browser bridge file does not let in the installed extension ($ExtId)" }
+# Started by anything but that extension, or with the app not running, the
+# bridge ends at once and says nothing.
+$Bridge = Start-Process -FilePath $BridgeExe -ArgumentList "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/" -PassThru -Wait
+if ($Bridge.ExitCode -ne 0) { throw "the browser bridge exited with $($Bridge.ExitCode)" }
+Write-Host "Browser bridge: registered for Chrome and Edge, extension $ExtId"
 
 # What a user types in a new CMD window finds both commands on PATH (public
 # #1105: windolive-brain.cmd was only in the install folder, not on PATH). A new
@@ -239,6 +261,9 @@ if (Test-Path -LiteralPath $Shortcut) { throw "the Start menu entry is still the
 if (Test-Path -LiteralPath $DesktopLink) { throw "the desktop shortcut is still there after uninstall" }
 if (Test-Path -LiteralPath $InstallDir) { throw "$InstallDir is still there after uninstall" }
 if ((Get-MachinePathEntries) -contains $BinDir) { throw "machine PATH still has $BinDir after uninstall" }
+foreach ($Key in @("HKLM:\SOFTWARE\Google\Chrome\NativeMessagingHosts\com.windolive.page", "HKLM:\SOFTWARE\Microsoft\Edge\NativeMessagingHosts\com.windolive.page")) {
+  if (Test-Path -LiteralPath $Key) { throw "$Key is still there after uninstall" }
+}
 
 # As a person installs it: the installer's own pages, pressed one by one. The
 # last page opens the app.

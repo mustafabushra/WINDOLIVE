@@ -180,6 +180,26 @@ _NO_FILES = _f("الايقونات ايقونات الايقونه ايقونه 
 _FOR_GOOD = _f("نهائيا نهائي للابد تماما بالكامل permanently forever completely")
 
 
+def _new_folder(w: Words, i: int, j: int) -> str:
+    """Windows calls a folder nobody named "New folder" ("مجلد جديد"), and
+    people ask for it by that name: "احذف مجلد جديد", "افتح مجلد مجلد جديد"
+    (0.9.14: neither was understood, the model took over, and after the right
+    folder it deleted another one). Where it is may follow: "... من سطح
+    المكتب". "Files/مجلد جديد", or "" when the words are not that."""
+    f, at = w.folded, ""
+    for k in range(i + 2, j):
+        if f[k] in _FROM | _AT:
+            if not (at := folder(w, k + 1, j)):
+                return ""
+            j = k
+            break
+    if j - i == 3 and f[i] in _FOLDER:
+        i += 1  # "مجلد مجلد جديد": the folder whose name is "مجلد جديد"
+    if j - i == 2 and f[i] in _FOLDER and f[i + 1] in _NEW:
+        return f"{at or 'Files'}/{_written(w, i, j)}"
+    return ""
+
+
 def deletes(w: Words) -> str:
     """The file or folder "احذف مجلد التجربة نهائياً من سطح المكتب" names, as
     `window delete_files` takes it: "Desktop/التجربة", "Files/التجربة". It goes
@@ -194,6 +214,8 @@ def deletes(w: Words) -> str:
         i += 1
     if set(f) & _NO_FILES or (f[0] in _DELETE_A_FILE and not (i < j and f[i] in _FOLDER | _A_FILE)):
         return ""
+    if new := _new_folder(w, i, j):
+        return new
     if cut := [k for k in range(i, j) if f[k] in _FOR_GOOD]:
         if cut != list(range(cut[0], cut[-1] + 1)):
             return ""
@@ -214,6 +236,30 @@ def deletes(w: Words) -> str:
 
 
 _A_FILE = _f("ملف الملف مستند المستند file document")
+_RESTORE = _f("استرجع استرجعلي استرجعي رجع رجعلي رجعي ارجع استعد استعيد restore recover")
+_BIN = _f("سله السله المحذوفات محذوفات اعاده التدوير the recycle bin trash")
+
+
+def restores(w: Words) -> str:
+    """The thing "استرجع مجلد الرحلة من سلة المحذوفات" names, as `window
+    undelete` takes it: its name, as said. "" when the words are not that
+    (0.9.14: the model opened the bin and right-clicked by guessing)."""
+    f = w.folded
+    if not 4 <= len(f) <= 12 or f[0] not in _RESTORE or any(x in catalog.NEGATIONS for x in f):
+        return ""
+    j = next((k for k in range(2, len(f) - 1) if f[k] in _FROM and all(x in _BIN for x in f[k + 1 :])), 0)
+    i = 1
+    while i < j and f[i] in _MINE:
+        i += 1
+    if j - i == 3 and f[i] in _FOLDER and f[i + 1] in _FOLDER:
+        i += 1  # "مجلد مجلد جديد"
+    if not (j - i == 2 and f[i] in _FOLDER and f[i + 1] in _NEW) and i < j and f[i] in _FOLDER | _A_FILE:
+        i += 1
+    if not 1 <= j - i <= 5 or f[i] in _THIS or any(x in _FROM | _AT for x in f[i:j]):
+        return ""
+    if any(x.startswith("و") and len(x) >= 4 and not x.startswith("وال") for x in f[i:j]):
+        return ""  # a second job, not a name
+    return _written(w, i, j)
 
 
 def opens(w: Words) -> str:
@@ -226,6 +272,8 @@ def opens(w: Words) -> str:
         i += 1
     if i >= len(f):
         return ""
+    if new := _new_folder(w, i, len(f)):
+        return new
     if f[i] in _FOLDER or f[-1] == "folder":
         place = folder(w, i, len(f))
         return place if "/" in place else ""

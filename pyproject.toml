@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "windolive"
-version = "0.9.14"
+version = "0.9.15"
 description = "WINDOLIVE: open-source, model-agnostic voice-and-screen computer-use agent for Windows. Talk, it clicks."
 readme = "README.md"
 license = { text = "MIT" }

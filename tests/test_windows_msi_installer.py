@@ -189,7 +189,7 @@ def test_the_build_pins_the_ui_extension_and_passes_the_license():
 def test_the_build_ships_the_client_and_the_app_both_checked():
     # The command line client and the app, each checked for a VC++ runtime import.
     assert "--bin windolive-windows --bin windolive-app" in SCRIPT
-    assert 'foreach ($Exe in @("windolive-windows.exe", "windolive-app.exe"))' in SCRIPT
+    assert 'foreach ($Exe in @("windolive-windows.exe", "windolive-app.exe", "windolive-page-bridge.exe"))' in SCRIPT
     assert 'check_msi.py") imports (Join-Path $Stage "bin\\$Exe")' in SCRIPT
     assert 'foreach ($Launcher in @("windolive.cmd", "windolive-brain.cmd", "bin\\windolive-brain.cmd"))' in SCRIPT
     assert '($Text -replace "`r?`n", "`r`n")' in SCRIPT, "launchers are written with CRLF"

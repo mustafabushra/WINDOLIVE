@@ -12,12 +12,15 @@ use std::time::Duration;
 use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_HIDDEN;
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree};
 use windows::Win32::UI::Shell::{
-    FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOCONFIRMMKDIR, FOF_NOERRORUI, FOF_RENAMEONCOLLISION, FOF_WANTNUKEWARNING,
-    FOFX_RECYCLEONDELETE, FileOperation, IFileOperation, IShellItem, IShellItemArray, SHCreateItemFromParsingName,
-    SHERB_NOCONFIRMATION, SHERB_NOPROGRESSUI, SHERB_NOSOUND, SHEmptyRecycleBinW, SHQUERYRBINFO, SHQueryRecycleBinW,
-    SIGDN_FILESYSPATH, SVGIO_ALLVIEW, SVGIO_SELECTION,
+    BHID_EnumItems, BHID_SFUIObject, CMF_NORMAL, CMINVOKECOMMANDINFO, FOF_ALLOWUNDO, FOF_NOCONFIRMATION,
+    FOF_NOCONFIRMMKDIR, FOF_NOERRORUI, FOF_RENAMEONCOLLISION, FOF_WANTNUKEWARNING, FOFX_RECYCLEONDELETE,
+    FOLDERID_RecycleBinFolder, FileOperation, IContextMenu, IEnumShellItems, IFileOperation, IShellItem,
+    IShellItemArray, KF_FLAG_DEFAULT, SHCreateItemFromParsingName, SHERB_NOCONFIRMATION, SHERB_NOPROGRESSUI,
+    SHERB_NOSOUND, SHEmptyRecycleBinW, SHGetKnownFolderItem, SHQUERYRBINFO, SHQueryRecycleBinW, SIGDN_FILESYSPATH,
+    SIGDN_NORMALDISPLAY, SVGIO_ALLVIEW, SVGIO_SELECTION,
 };
-use windows::core::{HSTRING, PCWSTR};
+use windows::Win32::UI::WindowsAndMessaging::{CreatePopupMenu, DestroyMenu, SW_SHOWNORMAL};
+use windows::core::{HSTRING, PCWSTR, s};
 
 use super::shell;
 use crate::launch::{self, KnownFolder};
@@ -397,6 +400,99 @@ pub fn delete(target: &str) -> Result<&'static str, String> {
     match done {
         Some(true) if !source.exists() => Ok("files-delete"),
         _ => Err("files_failed: Windows did not delete it (it may be open in a program, or protected)".into()),
+    }
+}
+
+/// Is `shown`, a name as the Recycle Bin lists it, the thing called `name`?
+/// The whole name, or the name without its ending on either side (Windows
+/// hides endings for most people). Never a part of a name.
+fn bin_name(shown: &str, name: &str) -> bool {
+    let (shown, name) = (shown.trim().to_lowercase(), name.trim().to_lowercase());
+    let stem = |s: &str| s.rsplit_once('.').map(|(a, _)| a.to_string());
+    !name.is_empty() && (shown == name || stem(&shown).as_deref() == Some(&name) || stem(&name) == Some(shown))
+}
+
+/// The things in the Recycle Bin called `name`.
+///
+/// # Safety
+/// On a thread with a COM apartment.
+unsafe fn bin_items(name: &str) -> windows::core::Result<Vec<IShellItem>> {
+    // SAFETY: documented shell interfaces; each name is copied, then freed once.
+    unsafe {
+        let bin: IShellItem = SHGetKnownFolderItem(&FOLDERID_RecycleBinFolder, KF_FLAG_DEFAULT, None)?;
+        let all: IEnumShellItems = bin.BindToHandler(None, &BHID_EnumItems)?;
+        let mut found = Vec::new();
+        loop {
+            let (mut one, mut got) = ([None], 0u32);
+            all.Next(&mut one, Some(&mut got))?;
+            let Some(item) = one[0].take().filter(|_| got == 1) else {
+                return Ok(found);
+            };
+            let shown = item.GetDisplayName(SIGDN_NORMALDISPLAY)?;
+            let text = shown.to_string().unwrap_or_default();
+            CoTaskMemFree(Some(shown.0 as _));
+            if bin_name(&text, name) {
+                found.push(item);
+            }
+        }
+    }
+}
+
+/// Windows' own "do it without a window" flag for a menu command.
+const NO_WINDOW: u32 = 0x400;
+
+/// `window undelete "NAME"`: the one thing with that name in the Recycle
+/// Bin, back where it was deleted from, by the bin's own Restore command.
+/// Nothing is touched when nothing has the name or several have, and
+/// "restored" is said only when it has left the bin.
+pub fn undelete(target: &str) -> Result<&'static str, String> {
+    let name = target.rsplit_once('/').map_or(target, |(_, n)| n).trim().to_string();
+    if name.is_empty() {
+        return Err("bad_command: undelete needs a name".into());
+    }
+    let wanted = name.clone();
+    let done = shell::with_shell_for(WORK, move || {
+        // SAFETY: a COM apartment (with_shell_for); documented shell interfaces.
+        unsafe {
+            let found = bin_items(&wanted)?;
+            if found.len() != 1 {
+                return Ok(Err(found.len()));
+            }
+            let menu: IContextMenu = found[0].BindToHandler(None, &BHID_SFUIObject)?;
+            let popup = CreatePopupMenu()?;
+            let ran = menu
+                .QueryContextMenu(popup, 0, 1, 0x7fff, CMF_NORMAL)
+                .ok()
+                .and_then(|()| {
+                    menu.InvokeCommand(&CMINVOKECOMMANDINFO {
+                        cbSize: size_of::<CMINVOKECOMMANDINFO>() as u32,
+                        fMask: NO_WINDOW,
+                        lpVerb: s!("undelete"),
+                        nShow: SW_SHOWNORMAL.0,
+                        ..Default::default()
+                    })
+                });
+            let _ = DestroyMenu(popup);
+            ran?;
+            let until = std::time::Instant::now() + Duration::from_secs(4);
+            loop {
+                if bin_items(&wanted)?.is_empty() {
+                    return Ok(Ok(true));
+                }
+                if std::time::Instant::now() > until {
+                    return Ok(Ok(false));
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+    });
+    match done {
+        Some(Ok(true)) => Ok("files-undelete"),
+        Some(Err(0)) => Err(format!("bin_missing: nothing named {name:?} is in the Recycle Bin")),
+        Some(Err(_)) => Err(format!(
+            "bin_choose: several things named {name:?} are in the Recycle Bin"
+        )),
+        _ => Err("bin_failed: Windows did not bring it back from the Recycle Bin".into()),
     }
 }
 

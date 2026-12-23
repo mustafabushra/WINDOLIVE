@@ -394,6 +394,20 @@ BRIEF_NOTE = " [Done, and checked. Say so in two or three words (like 'تم' or 
 ONCE_NOTE = " [This is the same request, already carried out ONCE. It was not run again. Do not send it again.]"
 
 
+LATE_WORDS_S = 2.0
+DID_NOTE = (
+    " [What Windolive itself did, step by step: «{}». Tell the user what was done in the words of these steps only. "
+    "Never name an action that is not among them: bringing a window forward or enlarging it is not closing it.]"
+)
+DID_NOTHING_NOTE = (
+    " [Windolive ran no step on the computer for this. Never say that something was opened, closed, changed or done.]"
+)
+UNSENT_NOTE = (
+    "[Windolive note] The user's last words were a command, and you sent no task for them, so Windolive ran them "
+    "itself. Whatever you just said about it is void. Tell the user only this result, in their language: "
+)
+
+
 def delegate_note(task_id: int, state: str, note: str, mode: str) -> str:
     """What the voice model hears when a delegated job ends. In dry-run
     (real control off) the planner's "done" only means the steps were shown:
@@ -507,6 +521,9 @@ class LiveAgent:
         self.speak = speak
         self.last_voice_t = -1e9
         self.last_tool_t = -1e9
+        self.heard_t = -1e9  # when the user's current words began to arrive
+        self.heard_whole = False  # the last piece closed what the user said
+        self.own_run = ""  # the words Windolive ran itself because the voice model did not
         self.trace: list[dict[str, Any]] = []
         self.metrics = LiveMetrics()
         self.refs: dict[str, Found] = {}
@@ -742,6 +759,9 @@ class LiveAgent:
                     self._cancelled_calls.add(cid_str)
                     task.cancel()
         elif ev.kind == "transcript_in":
+            if not self.user_text.strip() or self.heard_whole:
+                self.heard_t = s.clock.now()  # new words begin
+            self.heard_whole = ev.final
             self.user_text = (self.user_text + ev.text) if not ev.final else ev.text
             if not self.metrics.speech_events:
                 self.spoke = self.hush = False  # this voice model does not tell when the user speaks
@@ -796,6 +816,7 @@ class LiveAgent:
             await s.emit("live.activity", who="agent", active=False, interrupted=True)
         elif ev.kind == "turn_complete":
             self.replying = False
+            await self._run_unsent()
             if self.working_on is not None and self.spoke:
                 self.hush = True
             if self.agent_text.strip():
@@ -837,6 +858,40 @@ class LiveAgent:
         self.trace.append({"t": round(s.clock.now(), 3), "spoken_stop": True})
         await s.emit("live.activity", who="agent", active=False, interrupted=True)
         await s.stop(why="the user said stop")
+
+    def _direct(self, said: str) -> bool:
+        """The user's own words are a command Windolive knows by heart."""
+        s, said = self.s, " ".join(said.split())
+        if not said or len(said) > 200 or is_stop(said):
+            return False
+        try:
+            from .. import fast
+
+            phrases = s.fast_phrases() if hasattr(s, "fast_phrases") else None
+            plan, _ = fast.plan(
+                said, platform=getattr(s, "platform", "windows"), phrases=phrases, front_app=None, last=None
+            )
+        except Exception:  # noqa: BLE001 - a check that fails runs nothing
+            return False
+        return plan is not None
+
+    async def _run_unsent(self) -> None:
+        """The voice model answered a command by itself and sent no task:
+        "stop the recording" got "I have no screen recording feature" while
+        the recording went on (0.9.14 live test). When the user's words are
+        a command the direct path knows, and no tool was called for them,
+        Windolive runs them and tells the voice model what happened."""
+        said = " ".join(self.user_text.split())
+        # Words can arrive a moment after the tool call they caused.
+        if self.last_tool_t >= self.heard_t - LATE_WORDS_S or said == self.own_run or not self._direct(said):
+            return
+        self.own_run = said
+        self.trace.append({"t": round(self.s.clock.now(), 3), "ran_unsent": said[:80]})
+        r = await self.tool_task("delegate", said)
+        self.last_tool_t = self.s.clock.now()
+        note = r.get("note") or r.get("error") or ""
+        if r.get("state") in ("done", "failed", "stopped") or not r.get("ok"):
+            await self.backend.send_text(UNSENT_NOTE + note[:500])
 
     # ------------------------------------------------------------------- tools
     async def _tool(self, ev: LiveEvent) -> None:
@@ -1226,6 +1281,11 @@ class LiveAgent:
             dropped = await s.stop(why="the voice assistant called stop")
             waited = f" {dropped} request(s) that waited were dropped too: say so." if dropped else ""
             if not running:
+                said = " ".join(self.user_text.split())
+                if not dropped and self._direct(said):
+                    # "stop the recording" is a job of its own, not a stop of the
+                    # running job: the voice model answered "nothing is recording".
+                    return await self.tool_task("delegate", said)
                 return {"ok": True, "note": "Nothing was running. Say only that." + waited}
             return {
                 "ok": True,
@@ -1377,6 +1437,8 @@ class LiveAgent:
             note = f"{note[:200]} -> {hint}"
         if left := getattr(self.s, "not_done", {}).get(task_id):
             note = f"{note[:300]} [Steps that did NOT happen: {', '.join(left)}. Say so.]"
+        if d["state"] == "done" and (ran := getattr(self.s, "did", {}).get(task_id)) is not None:
+            note = note[:300] + (DID_NOTE.format("، ".join(ran)) if ran else DID_NOTHING_NOTE)
         if task_id in getattr(self.s, "unseen", ()):
             note = note[:300] + UNSEEN_NOTE
         if task_id in self.s.asked:
