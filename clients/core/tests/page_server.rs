@@ -128,7 +128,12 @@ fn profile(file: &PathBuf, token: Option<&str>, answer: impl Fn(&Value) -> Optio
             if s.read_exact(&mut len).is_err() {
                 return;
             }
-            let mut body = vec![0u8; u32::from_le_bytes(len) as usize];
+            // The app's questions are small; anything else is not one.
+            let len = u32::from_le_bytes(len) as usize;
+            if len > 64 * 1024 {
+                return;
+            }
+            let mut body = vec![0u8; len];
             if s.read_exact(&mut body).is_err() {
                 return;
             }
