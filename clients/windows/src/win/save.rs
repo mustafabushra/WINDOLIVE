@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
     BM_CLICK, EnumChildWindows, GetClassNameW, GetDlgCtrlID, GetWindowThreadProcessId, IsWindowVisible, PostMessageW,
-    SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_GETTEXT, WM_SETTEXT,
+    SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_CLOSE, WM_GETTEXT, WM_SETTEXT,
 };
 use windows::core::{BOOL, HSTRING};
 
@@ -169,6 +169,11 @@ pub fn save_as(
     if there(&dir, name) {
         return Err("save_exists: a file with that name is there already".into());
     }
+    if dir.join(name).is_dir() {
+        // The dialog would open that folder instead of saving, and the
+        // window stays open (0.9.14 on a laptop: "not saved" twice).
+        return Err("save_folder: a folder with that name is there, so no file was saved under it".into());
+    }
     let pid = process(probe::hwnd(front));
     press(keys)?;
     let until = Instant::now() + OPENS;
@@ -197,7 +202,13 @@ pub fn save_as(
         Ok("save-as")
     } else {
         let said = says(pid);
-        if said.is_empty() {
+        if dialog_of(pid) == Some(dialog) {
+            // Windows did not take the name and asks nothing: the window is
+            // closed again, so the next try does not start inside it.
+            // SAFETY: a close message for the dialog this call opened.
+            let _ = unsafe { PostMessageW(Some(dialog), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+            Err("save_asks: Windows did not save under that name there, and I closed its Save as window again".into())
+        } else if said.is_empty() {
             Err("save_asks: the file is not there yet; the program may be asking something".into())
         } else {
             Err(format!("save_asks: the file is not there; the program says: {said}"))

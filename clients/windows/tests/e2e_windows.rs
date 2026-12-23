@@ -713,7 +713,18 @@ fn a_folder_is_deleted_by_its_name_to_the_recycle_bin() {
     }
     assert!(b.input.window("delete_files", "Desktop").is_err());
     assert!(kept.exists() && desktop.exists());
+    // "Bring it back from the Recycle Bin": by its name, to where it was,
+    // with what was in it (0.9.14 on a real PC: a right click by guessing).
+    let start = Instant::now();
+    let back = b.input.window("undelete", &name);
+    eprintln!("undelete by name: {back:?} in {} ms", start.elapsed().as_millis());
+    let there = gone.join("a.txt").exists();
+    let again = b.input.window("undelete", &name);
+    let _ = std::fs::remove_dir_all(&gone);
     let _ = std::fs::remove_dir_all(&kept);
+    assert_eq!(back.unwrap(), "files-undelete");
+    assert!(there, "the folder and its file are back on the desktop");
+    assert!(again.unwrap_err().starts_with("bin_missing"));
 }
 
 /// "Move X from the desktop to Downloads": that one, whatever is in front,
@@ -1507,6 +1518,17 @@ fn a_document_is_saved_by_name() {
     );
     let there = file.exists();
     let again = b.input.window("save_as", &line);
+    // 0.9.14 on a real PC: the name was a folder's name, so the Save as
+    // window opened that folder and stayed open. Now nothing is opened.
+    let folder = desktop.join(format!("مجلد {}", std::process::id()));
+    std::fs::create_dir(&folder).unwrap();
+    let taken = b
+        .input
+        .window("save_as", &format!("Desktop/مجلد {}", std::process::id()));
+    let left_open = win::window::list()
+        .first()
+        .is_some_and(|(_, w)| w.title.to_lowercase().starts_with("save as"));
+    let _ = std::fs::remove_dir(&folder);
     let _ = b.input.window("close", "Notepad");
     let _ = app.kill();
     let _ = app.wait();
@@ -1514,6 +1536,8 @@ fn a_document_is_saved_by_name() {
     assert_eq!(saved.unwrap(), "save-as", "{:?}", win::window::list());
     assert!(there);
     assert!(again.unwrap_err().starts_with("save_exists"));
+    assert!(taken.unwrap_err().starts_with("save_folder"));
+    assert!(!left_open, "a Save as window was left open");
 }
 
 /// 0.9.13 on a real PC: an Arabic sentence came out of Notepad with letters

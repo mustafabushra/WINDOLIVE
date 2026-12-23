@@ -530,6 +530,7 @@ class Session(QueueSession, FastSession):
         self._live_asked = (None, False)  # live.start as the client asked for it
         self.live_restarts: list[float] = []
         self.not_done: dict[int, list[str]] = {}  # a job's steps that were refused, in plain words
+        self.did: dict[int, list[str]] = {}  # what a model's finished job really ran, in plain words
         self.fast_choice = None  # a question about real choices, waiting for its answer
         self.open_question = None  # (brain clock, request, question): the next request may answer it
         self.last_picture = None  # (brain clock,): when a screenshot was last taken here
@@ -1600,6 +1601,11 @@ class Session(QueueSession, FastSession):
                 self.unseen.add(t.id)
             if result.status in ("done", "asked"):
                 self.tasks.note(result.summary or result.status, t.id)
+                if result.status == "done" and not b.cfg.guide and self.fast_windows():
+                    # The voice said "closed it" after a maximize (0.9.14 live test).
+                    self.did[t.id] = speak.steps(worked(b), arabic(t.title))
+                    while len(self.did) > 32:
+                        self.did.pop(next(iter(self.did)))
                 if result.status == "asked":
                     self.asked.add(t.id)
                     self.note_question(t.title, " ".join(b.said[-2:]) or result.summary)

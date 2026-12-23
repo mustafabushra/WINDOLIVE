@@ -256,6 +256,7 @@ pub fn act(h: HWND, action: WindowAction) -> Result<&'static str, String> {
             | WindowAction::MoveFiles
             | WindowAction::CopyFiles
             | WindowAction::DeleteFiles
+            | WindowAction::Undelete
             | WindowAction::EmptyBin
             | WindowAction::RecordStart
             | WindowAction::RecordStop

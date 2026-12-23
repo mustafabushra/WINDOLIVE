@@ -11,7 +11,7 @@ from contextlib import suppress
 from .. import draw
 from ..act.quartz import DryRunBackend
 from ..act.executor import Executor, ExecResult
-from ..brain.loop import STOPPED_BEFORE_SEND, Brain
+from ..brain.loop import SAVES, STOPPED_BEFORE_SEND, Brain
 from ..clock import ActionTiming
 from ..commands import (
     FILE_ACTIONS,
@@ -32,7 +32,7 @@ from ..elements import _clean_text
 from ..fast import buttons, files, mail, named, speak
 from ..fast.matcher import clean
 from ..fast.matcher import match as match_fast
-from ..fast.plan import closes_as_said, finishes, longer_name, named_browser
+from ..fast.plan import closes_as_said, finishes, longer_name, named_browser, windows_named
 from ..fast.text import fold, is_arabic
 from ..instant import is_browser
 from ..picture import Picture
@@ -518,10 +518,18 @@ RECOVERY_HINTS |= {
     "recording_pick": "Windows' recorder is open and waits for the user: say with say that they mark the part of the "
     "screen to record and press Start, then stop. Press nothing yourself.",
     "icons": "Windows did not change the desktop icons. Tell the user so.",
+    "bin_missing": "nothing in the Recycle Bin has that name, and nothing was changed. Tell the user so with say; "
+    "never open the Recycle Bin to click in it.",
+    "bin_choose": "several things in the Recycle Bin have that name. Tell the user to open the Recycle Bin and pick "
+    "the one they want; restore nothing yourself.",
+    "bin_failed": "Windows did not bring it back from the Recycle Bin. Tell the user so.",
     "save_app": "this program's Save as is not known. Bring the document to the front if it is not, else save it "
     "through the program's own menu, one step at a time, looking after each.",
     "save_exists": "a file with that name is there already and was not replaced. Tell the user with say, and ask for "
     "another name.",
+    "save_folder": "a folder with that name is in that place, so a file of that name was not saved there. Did the "
+    "user mean to save INTO that folder? Then write its name before the file's name: window save_as "
+    '"Desktop/FOLDER/NAME". Else ask them with say for another name.',
     "save_unseen": "the program did not open its Save as window. Look at the screen for what is in the way.",
     "save_asks": "the file is not on the disk yet. Look at the screen: the program may be asking something, and the "
     "user answers that. Never say it was saved.",
@@ -537,7 +545,7 @@ RECOVERY_HINTS |= {
 NOT_POSTED_ERRORS = (
     "taskbar_click", "brightness", "brightness_same", "brightness_short", "volume", "files_undo", "folder_exists", "folder_name",
     "files_missing", "files_choose", "files_kept", "files_none", "files_look", "files_same", "files_failed", "files_place", "radio", "radio_none", "bin", "recording_unseen", "recording_none",
-    "recording_pick", "recording_other", "recording_failed", "files_folder", "icons", "save_app", "save_exists", "save_unseen", "save_asks", "field_no_text",
+    "recording_pick", "recording_other", "recording_failed", "files_folder", "icons", "bin_missing", "bin_choose", "bin_failed", "save_app", "save_exists", "save_folder", "save_unseen", "save_asks", "field_no_text",
 )  # fmt: skip
 ADDRESS_KEYS = frozenset(map(frozenset, (("control", "l"), ("control", "t"), ("option", "d"))))
 MAX_AGAIN = 4  # copies of a step that already worked before the task stops
@@ -596,6 +604,9 @@ class SessionBrain(Brain):
         self._just_ran = ""  # the last line that worked, see _ran_already
         self._again = 0
         self._told_language = False
+        self._deleted: list[str] = []  # what `window delete_files` put in the Recycle Bin in this job
+        self._save_by_hand = False
+        self._closed: list[str] = []  # the windows `window close "Name"` closed in this job
         self._choices: tuple[str, ...] = ()  # the client asked which one: these, and the user picks
         self._told_type_into = False
         self._planned = False  # a model writes the lines
@@ -768,6 +779,8 @@ class SessionBrain(Brain):
         if error or timing.extra.get("verdict") == "deny":
             _, _, reason = (self.confirmed[-1] if self.confirmed else "").rpartition(" (denied: ")
             self.refused = (cmd, str(error or ""), "" if error else reason)
+            if str(error or "").startswith("save_app"):
+                self._save_by_hand = True  # this program has no known Save as: its own menu is the way
             self.refusals.append(cmd)
             if (action := self._settles(cmd)) and not str(error).startswith("files_same"):
                 self._owed = (action, f"{cmd.raw} did not run ({client_reason(str(error or 'not allowed'))})")
@@ -798,6 +811,10 @@ class SessionBrain(Brain):
                 s.last_picture = (s.clock.now(),)
             self._recoveries = 0
             self._did.append(cmd)
+            if cmd.verb == "window" and cmd.args.get("action") == "delete_files":
+                self._deleted.append(str(cmd.args.get("text") or "").rpartition("/")[2].strip().lower())
+            if cmd.verb == "window" and cmd.args.get("action") == "close" and cmd.args.get("text"):
+                self._closed.append(str(cmd.args["text"]).strip().lower())
             if self._owed is not None and self._makes_up_for(cmd, self._owed[0]):
                 self._owed = None
             if self.recording is not None and timing.extra.get("verdict") in ("allow", "confirm"):
@@ -895,6 +912,38 @@ class SessionBrain(Brain):
             if is_arabic(self.task) and not is_arabic(text) and len(re.findall(r"[A-Za-z]{2,}", text)) >= 4:
                 self._told_language = True
                 return "the user speaks Arabic. Write the same line again with its words in Arabic"
+        if cmd.verb == "window" and cmd.args.get("action") == "delete_files":
+            # 0.9.14: "احذف مجلد جديد" deleted that folder, then the model wrote
+            # the line again, and then for a folder with another name, which
+            # went to the Recycle Bin after the user's yes. Only a name the
+            # user said is deleted, and each one once.
+            name = str(cmd.args.get("text") or "").rpartition("/")[2].strip()
+            if name.lower() in self._deleted:
+                return (
+                    f"{name} is already in the Recycle Bin: the delete worked. Delete nothing else. If that was "
+                    "all the user asked for, write done"
+                )
+            # "التقرير.docx" for "ملف التقرير" is the name they said; the
+            # ending and the "ال" are not part of what is compared.
+            wanted = {named.stem(x) for x in clean(re.sub(r"\.[A-Za-z0-9]{1,5}$", "", name)).folded}
+            if not wanted or not wanted <= {named.stem(x) for x in words}:
+                return (
+                    f'the user did not say "{name}": only a file or folder they named themselves is deleted, by '
+                    "that exact name. If the one they named is gone or cannot be found, tell them so with done, "
+                    "and delete nothing else"
+                )
+        if cmd.verb == "window" and cmd.args.get("action") == "close" and cmd.args.get("text") and self._closed:
+            # 0.9.14 live test: "close the prompter" closed it, and then a
+            # second window nobody named. After one window is closed, another
+            # is closed only when the user named it too.
+            name = str(cmd.args["text"]).strip()
+            wanted = {named.stem(x) for x in clean(name).folded}
+            said = wanted and wanted <= {named.stem(x) for x in words}
+            if not said and name.lower() not in self._closed and name.lower() not in windows_named(self.task):
+                return (
+                    f'the window the user asked for is closed, and they did not name "{name}": close no other '
+                    "window. If that was all they asked for, write done"
+                )
         if cmd.verb == "press":
             keys = set(cmd.args["keys"])
             if keys == {"cmd", "x"} and not POWER_WORDS & set(words):
@@ -923,6 +972,21 @@ class SessionBrain(Brain):
                         "shift+delete destroys the file for good. Write press delete: it goes to the Recycle Bin, "
                         "where the user can still get it back"
                     )
+            if (
+                (keys == {"f12"} or keys == {"control", "shift", "s"})
+                and SAVES.search(self.task)
+                and not self._save_by_hand
+                and self.on_windows()
+            ):
+                # 0.9.14 live test: F12 in Word, then a whole path typed by
+                # hand and Return, twice; one copy went to Downloads unasked.
+                return (
+                    "that opens the Save as window, where a path typed by hand ends in the wrong folder. Write one "
+                    'line instead: window save_as "Desktop/FOLDER/NAME" (the folder the user said, then the name; '
+                    "no ending). It opens the window itself, writes the place, and checks that the file is there. "
+                    "When it answered that the file is not there, look at the screen and tell the user what the "
+                    "program asks; never press this key again"
+                )
             if keys == {"cmd", "shift", "r"}:
                 return (
                     "that only opens a tool where the user has to mark an area and press Start. Write window "

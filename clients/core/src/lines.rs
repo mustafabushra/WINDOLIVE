@@ -156,7 +156,7 @@ impl Level {
 }
 
 /// What `window` can do to a window.
-pub const WINDOW_ACTIONS: [&str; 37] = [
+pub const WINDOW_ACTIONS: [&str; 38] = [
     "minimize",
     "maximize",
     "restore",
@@ -180,6 +180,7 @@ pub const WINDOW_ACTIONS: [&str; 37] = [
     "move_files",
     "copy_files",
     "delete_files",
+    "undelete",
     "empty_bin",
     "record_start",
     "record_stop",
@@ -483,6 +484,9 @@ pub fn parse(line: &str) -> Result<Line, String> {
             {
                 return Err("delete_files needs a folder and a name: \"Desktop/Old report\"".into());
             }
+            if action == "undelete" && name.trim().is_empty() {
+                return Err("undelete needs the name of the thing in the Recycle Bin: \"Old report\"".into());
+            }
             if matches!(action.as_str(), "move_files" | "copy_files") && name.trim().is_empty() {
                 return Err(format!("{action} needs a folder: \"Desktop\""));
             }
@@ -729,6 +733,8 @@ mod tests {
         );
         // Never without a name: that would be "whatever is selected".
         assert!(parse("window delete_files").is_err());
+        assert_eq!(parse(r#"window undelete "Old report""#), w("undelete", "Old report"));
+        assert!(parse("window undelete").is_err());
         assert!(parse(r#"window delete_files "Desktop""#).is_err());
         assert_eq!(parse("window hide_icons"), w("hide_icons", ""));
         assert_eq!(

@@ -106,10 +106,11 @@ def test_no_asked_for_delete_runs_when_the_answer_is_no(monkeypatch):
     play(monkeypatch, script)
 
 
-def test_what_went_to_the_bin_is_not_promised_back_by_undo():
+def test_what_went_to_the_bin_comes_back_by_its_name():
+    # 0.9.12 could only say "it is in the Recycle Bin". Since 0.9.15 Windows
+    # puts it back by its name, and says so only when it has left the bin.
     o = undo.op(0.0, "احذف مجلد التجربة", ['window delete_files "Desktop/التجربة"'])
-    assert o.back is None and o.why == undo.BIN
-    assert "سلة المحذوفات" in undo.cannot(o, True) and "Recycle Bin" in undo.cannot(o, False)
+    assert o.back == ('window undelete "التجربة"',) and o.why is None
     assert speak.step('window delete_files "Desktop/التجربة"', True).startswith("حذف")
 
 

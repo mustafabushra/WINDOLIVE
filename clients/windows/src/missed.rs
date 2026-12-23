@@ -69,9 +69,9 @@ fn line(e: &Entry, arabic: bool) -> String {
 
 /// A step without the text it typed (it may be a message or a password).
 pub(crate) fn without_typed(step: &str) -> String {
-    for lead in ["كتابة: ", "Type "] {
+    for (lead, said, unit) in [("كتابة: ", "كتابة نص", "حرف"), ("Type ", "Type", "letters")] {
         if let Some(t) = step.strip_prefix(lead) {
-            return format!("{lead}({})", t.chars().count());
+            return format!("{said} ({} {unit})", t.chars().count());
         }
     }
     step.to_string()
@@ -141,7 +141,7 @@ mod tests {
         ]);
         let one = last_request(&l.entries(), true).unwrap();
         assert!(one.contains("اكتب لأحمد") && one.contains("كتبتها"), "{one}");
-        assert!(!one.contains("secret") && one.contains("كتابة: (9)"), "{one}");
+        assert!(!one.contains("secret") && one.contains("كتابة نص (9 حرف)"), "{one}");
         assert!(!one.contains("المفكرة"), "only the last request: {one}");
         // Typed requests have no "you" line; nothing asked is nothing to keep.
         let one = last_request(&log(&["task: Open Word", "error: x"]).entries(), false).unwrap();

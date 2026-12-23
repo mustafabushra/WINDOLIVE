@@ -1,7 +1,7 @@
 //! The page server and `PagedAx` against a scripted bridge: no browser.
 //! (`page_browser.rs` runs the same path through a real Chromium.)
 
-use std::io::{Read, Write};
+use std::io::Write;
 use std::net::TcpStream;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use windolive_client_core::backend::{Accessibility, AxAction};
-use windolive_client_core::page::{PageRead, PageServer, PagedAx, locate, merge, page_nodes, page_titles};
+use windolive_client_core::page::{PageRead, PageServer, PagedAx, locate, merge, page_nodes, page_titles, read_frame};
 use windolive_client_core::privacy::{AxNode, TargetBinding, element_table};
 use windolive_client_core::protocol::AxElement;
 
@@ -124,20 +124,10 @@ fn profile(file: &PathBuf, token: Option<&str>, answer: impl Fn(&Value) -> Optio
         };
         send(&mut s, &json!({"hello": 1, "version": "0.0.0"}));
         loop {
-            let mut len = [0u8; 4];
-            if s.read_exact(&mut len).is_err() {
+            // Read as the app itself reads the bridge: one framing, one size limit.
+            let Some(q) = read_frame(&mut s) else {
                 return;
-            }
-            // The app's questions are small; anything else is not one.
-            let len = u32::from_le_bytes(len) as usize;
-            if len > 64 * 1024 {
-                return;
-            }
-            let mut body = vec![0u8; len];
-            if s.read_exact(&mut body).is_err() {
-                return;
-            }
-            let q: Value = serde_json::from_slice(&body).unwrap();
+            };
             match answer(&q) {
                 Some(mut a) => {
                     a["id"] = q["id"].clone();

@@ -270,6 +270,10 @@ pub fn describe_ar(what: &str) -> String {
         return format!("كتابة: {t}");
     }
     if let Some(k) = after("press") {
+        if k.starts_with('#') {
+            // "#79" is the model's own number for a button: no use to a person.
+            return "الضغط على زر في الشاشة".into();
+        }
         return format!("ضغط الأزرار: {k}");
     }
     if let Some(k) = after("hold") {
@@ -286,6 +290,7 @@ pub fn describe_ar(what: &str) -> String {
         ("set brightness", "ضبط سطوع الشاشة"),
         ("move the files to", "نقل الملفات إلى"),
         ("copy the files to", "نسخ الملفات إلى"),
+        ("save the file as", "حفظ الملف باسم"),
     ] {
         if let Some(level) = after(en) {
             return format!("{ar}: {}", level.trim_matches('"'));
@@ -295,6 +300,9 @@ pub fn describe_ar(what: &str) -> String {
         if let Some((what, to)) = after(en).and_then(|r| r.rsplit_once(" to ")) {
             return format!("{ar} {what} إلى {}", to.trim_matches('"'));
         }
+    }
+    if let Some(what) = after("bring").and_then(|r| r.strip_suffix(" back from the Recycle Bin")) {
+        return format!("استرجاع {} من سلة المحذوفات", what.trim());
     }
     if let Some(what) = after("delete").and_then(|r| r.strip_suffix(" to the Recycle Bin")) {
         return format!("حذف {} إلى سلة المحذوفات", what.trim());

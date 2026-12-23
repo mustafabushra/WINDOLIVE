@@ -122,7 +122,7 @@ WINDOW_ACTIONS = (
     "minimize", "maximize", "restore", "front", "close", "left", "right",
     "desktop", "restore_all", "sort_date", "sort_name", "sort_size", "sort_type",
     "undo_files", "brighter", "dimmer", "volume", "brightness", "mute", "unmute",
-    "move_files", "copy_files", "delete_files", "empty_bin", "record_start", "record_stop",
+    "move_files", "copy_files", "delete_files", "undelete", "empty_bin", "record_start", "record_stop",
     "hide_icons", "show_icons", "save_as", "teach", "lessons", "settings", "memory", "problems", "show_moved", "bluetooth_on", "bluetooth_off",
 )  # fmt: skip
 LEVEL_ACTIONS = ("volume", "brightness")
@@ -443,6 +443,12 @@ def _window_line(verb_word: str, rest: str, raw: str, index: int) -> Parsed | No
             raw=raw,
             reason='window delete_files needs a folder and a name: window delete_files "Desktop/Old report" '
             '("Files/Old report" when the folder was not said)',
+            index=index,
+        )
+    if action == "undelete" and not name.strip():
+        return Rejected(
+            raw=raw,
+            reason='window undelete needs the name of the thing in the Recycle Bin: window undelete "Old report"',
             index=index,
         )
     if action == "save_as" and not all(x.strip() for x in (name.partition("/")[0], name.partition("/")[2])):

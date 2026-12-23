@@ -972,6 +972,8 @@ pub enum WindowAction {
     CopyFiles,
     /// One file or folder, by its name, to the Recycle Bin.
     DeleteFiles,
+    /// One thing in the Recycle Bin, by its name, back where it was.
+    Undelete,
     /// Where the last files that were moved or copied are now.
     ShowMoved,
     EmptyBin,
@@ -1021,6 +1023,7 @@ impl WindowAction {
             "move_files" => WindowAction::MoveFiles,
             "copy_files" => WindowAction::CopyFiles,
             "delete_files" => WindowAction::DeleteFiles,
+            "undelete" => WindowAction::Undelete,
             "empty_bin" => WindowAction::EmptyBin,
             "record_start" => WindowAction::RecordStart,
             "record_stop" => WindowAction::RecordStop,

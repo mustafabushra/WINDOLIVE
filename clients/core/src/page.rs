@@ -283,7 +283,10 @@ pub struct PageServer {
     asked: Mutex<u64>,
 }
 
-fn read_frame(s: &mut TcpStream) -> Option<Value> {
+/// One message of the bridge's framing: four bytes of length, then JSON no
+/// longer than [`MAX_FRAME`]. None when the other side is gone or sent
+/// anything else.
+pub fn read_frame(s: &mut TcpStream) -> Option<Value> {
     let mut len = [0u8; 4];
     s.read_exact(&mut len).ok()?;
     let len = u32::from_le_bytes(len) as usize;

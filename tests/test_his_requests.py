@@ -69,6 +69,13 @@ DIRECT = [
     # 0.9.13, his own test (invented names).
     ("سوي مجلد فاضي اسمه رحلة", ['open "Desktop new folder رحلة"']),
     ("افتح مفكرة جديدة واكتب مرحبا يا عالم", ['open "Notepad"', "press control+n", 'type "مرحبا يا عالم"']),
+    # 0.9.14, his own test.
+    ("احذف مجلد جديد", ['window delete_files "Files/مجلد جديد"']),
+    ("استرجع مجلد جديد من سلة المحذوفات", ['window undelete "مجلد جديد"']),
+    ("افتح مجلد مجلد جديد", ['open "Files/مجلد جديد"']),
+    ("اخرج إلى سطح المكتب", ["window desktop"]),
+    ("صغر النوافذ ونظف الشاشة", ["window desktop"]),
+    ("وقف تسجيل الشاشة", ["window record_stop"]),
 ]
 
 # Never a direct command: a negation, a question about the screen, a job
