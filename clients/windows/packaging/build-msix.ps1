@@ -167,7 +167,7 @@ $ManifestPath = Join-Path $Layout "AppxManifest.xml"
 # one file (the default config would split it by language and scale).
 Copy-Item -LiteralPath (Join-Path $Store "Strings") -Destination $Res -Recurse
 $Config = Join-Path $Work "priconfig.xml"
-& $MakePri createconfig /cf $Config /dl en-US /pv 10.0.0 /o | Out-Host
+& $MakePri createconfig /cf $Config /dq en-US /pv 10.0.0 /o | Out-Host
 if ($LASTEXITCODE -ne 0) { throw "makepri createconfig failed" }
 $ConfigXml = [xml] (Get-Content -LiteralPath $Config -Raw)
 foreach ($Node in @($ConfigXml.SelectNodes("//packaging"))) { [void] $Node.ParentNode.RemoveChild($Node) }
