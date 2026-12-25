@@ -40,7 +40,13 @@ function Test-FirstStart {
     # What the bar says when the talk shortcut is pressed.
     [string] $TalkAnswer = "bar: (No microphone|Listening)"
   )
-  function Get-App { @(Get-Process -Name "windolive-app" -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $Exe }) }
+  # The running app, by the file it runs from. Asked of Windows' own process
+  # list: Get-Process cannot read the path of a Store package's process.
+  function Get-App {
+    @(Get-CimInstance -ClassName Win32_Process -Filter "Name = 'windolive-app.exe'" -ErrorAction SilentlyContinue |
+      Where-Object { $_.ExecutablePath -eq $Exe } |
+      ForEach-Object { Get-Process -Id $_.ProcessId -ErrorAction SilentlyContinue })
+  }
 
   Remove-Item -LiteralPath $AppLog, $Keys -ErrorAction SilentlyContinue
   Remove-Item -LiteralPath (Join-Path $env:USERPROFILE ".windolive\app.json") -ErrorAction SilentlyContinue
@@ -48,6 +54,10 @@ function Test-FirstStart {
   & $Start | Out-Null
   Start-Sleep -Seconds 8
   $App = Get-App | Select-Object -First 1
+  if (-not $App) {
+    Write-Host "no running windolive-app.exe from $Exe. Running now:"
+    Get-CimInstance -ClassName Win32_Process -Filter "Name = 'windolive-app.exe'" | ForEach-Object { Write-Host "  $($_.ProcessId) $($_.ExecutablePath)" }
+  }
   # A first start opens the short welcome tour; skipping it (as closing it
   # does) opens Settings, since there is no key yet.
   $Tour = [Wl.U]::FindWindowW("WindoliveTour", [NullString]::Value)
@@ -97,7 +107,8 @@ function Test-FirstStart {
   $Alive = $App -and -not $App.HasExited
   # Only what this check started.
   Get-App | Stop-Process -Force -ErrorAction SilentlyContinue
-  Get-Process -Name python -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$BrainDir*" } | Stop-Process -Force
+  Get-CimInstance -ClassName Win32_Process -Filter "Name = 'python.exe'" -ErrorAction SilentlyContinue |
+    Where-Object { $_.ExecutablePath -like "$BrainDir*" } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
   # Read once the app is gone: it keeps its log open for writing.
   Start-Sleep -Seconds 1
   $Started = if (Test-Path -LiteralPath $AppLog) { [IO.File]::ReadAllText($AppLog) } else { "" }

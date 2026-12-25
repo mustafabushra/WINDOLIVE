@@ -140,8 +140,9 @@ try {
 } finally {
   Write-Host "remove"
   if ($Family) {
-    Get-Process -Name "windolive-app", "python" -ErrorAction SilentlyContinue |
-      Where-Object { $_.Path -like "*\WindowsApps\$($Id.Name)_*" } | Stop-Process -Force -ErrorAction SilentlyContinue
+    Get-CimInstance -ClassName Win32_Process -Filter "Name = 'windolive-app.exe' OR Name = 'python.exe'" -ErrorAction SilentlyContinue |
+      Where-Object { $_.ExecutablePath -like "*\WindowsApps\$($Id.Name)_*" } |
+      ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
   }
   foreach ($Installed in @(Get-AppxPackage -Name $Id.Name)) { Remove-AppxPackage -Package $Installed.PackageFullName }
   if ($Trusted) { Remove-Item -LiteralPath "Cert:\LocalMachine\TrustedPeople\$($Trusted.Thumbprint)" -Force -ErrorAction SilentlyContinue }
