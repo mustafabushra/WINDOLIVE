@@ -51,6 +51,13 @@ function Test-FirstStart {
   Remove-Item -LiteralPath $AppLog, $Keys -ErrorAction SilentlyContinue
   Remove-Item -LiteralPath (Join-Path $env:USERPROFILE ".windolive\app.json") -ErrorAction SilentlyContinue
   if (Get-App) { throw "Windolive is already running from $Exe" }
+  # If the app crashes, Windows keeps a dump of it here, read below.
+  $Dumps = Join-Path ([IO.Path]::GetTempPath()) ("windolive-dumps-" + [Guid]::NewGuid().ToString("N"))
+  $DumpKey = "HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps\windolive-app.exe"
+  New-Item -ItemType Directory -Force -Path $Dumps | Out-Null
+  New-Item -Path $DumpKey -Force | Out-Null
+  Set-ItemProperty -LiteralPath $DumpKey -Name "DumpFolder" -Value $Dumps
+  Set-ItemProperty -LiteralPath $DumpKey -Name "DumpType" -Value 1 -Type DWord
   & $Start | Out-Null
   Start-Sleep -Seconds 8
   $App = Get-App | Select-Object -First 1
@@ -112,7 +119,19 @@ function Test-FirstStart {
     Get-WinEvent -FilterHashtable @{ LogName = "Application"; Level = 1, 2; StartTime = (Get-Date).AddMinutes(-5) } -ErrorAction SilentlyContinue |
       Where-Object { $_.Message -match "windolive" } | Select-Object -First 4 |
       ForEach-Object { Write-Host "Windows event $($_.Id) ($($_.ProviderName)): $($_.Message)" }
+    # Where each crash was: the stack of the thread that failed.
+    $Cdb = Join-Path ${env:ProgramFiles(x86)} "Windows Kits\10\Debuggers\x64\cdb.exe"
+    foreach ($Dump in @(Get-ChildItem -LiteralPath $Dumps -Filter "*.dmp" -ErrorAction SilentlyContinue | Sort-Object LastWriteTime)) {
+      Write-Host "---- crash dump $($Dump.Name) ($($Dump.LastWriteTime.ToString('HH:mm:ss'))) ----"
+      if (Test-Path -LiteralPath $Cdb) {
+        & $Cdb -z $Dump.FullName -y "srv*$Dumps\sym*https://msdl.microsoft.com/download/symbols" -c ".ecxr; kn 40; q" 2>&1 |
+          Select-Object -Last 60 | ForEach-Object { Write-Host "  $_" }
+      } else {
+        Write-Host "  no cdb.exe on this machine to read it"
+      }
+    }
   }
+  Remove-Item -LiteralPath $DumpKey -Recurse -Force -ErrorAction SilentlyContinue
   # Only what this check started.
   Get-App | Stop-Process -Force -ErrorAction SilentlyContinue
   Get-CimInstance -ClassName Win32_Process -Filter "Name = 'python.exe'" -ErrorAction SilentlyContinue |
