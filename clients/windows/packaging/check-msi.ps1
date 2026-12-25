@@ -142,97 +142,16 @@ $OnDesktop = (New-Object -ComObject WScript.Shell).CreateShortcut($DesktopLink)
 if ($OnDesktop.TargetPath -ne $Want) { throw "the desktop shortcut points at '$($OnDesktop.TargetPath)', expected '$Want'" }
 Write-Host "desktop: Windolive -> $($OnDesktop.TargetPath)"
 
-# (PowerShell turns $null into "" for a string argument: [NullString]::Value
-# is the real null FindWindowW needs to match any title.)
-# A first start as a new user would see it: the app starts, writes its log,
-# stays up and opens the welcome tour, then Settings, by itself. The check
-# then fills Settings the way a person does (picks Gemini, pastes a key,
-# Save), and holds the talk
-# shortcut: with no microphone on this machine the app must say so, not
-# crash. A start-up failure shows a dialog and logs "cannot start".
-$AppLog = Join-Path $env:LOCALAPPDATA "Windolive\app.log"
-$Keys = Join-Path $env:APPDATA "Windolive\keys.bin"
-Remove-Item -LiteralPath $AppLog, $Keys -ErrorAction SilentlyContinue
-Remove-Item -LiteralPath (Join-Path $env:USERPROFILE ".windolive\app.json") -ErrorAction SilentlyContinue
-Add-Type -Namespace Wl -Name U -MemberDefinition @'
-[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindowW(string c, string t);
-[DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
-[DllImport("user32.dll")] public static extern IntPtr GetDlgItem(IntPtr h, int id);
-[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr SendMessageW(IntPtr h, uint m, IntPtr w, string l);
-[DllImport("user32.dll")] public static extern IntPtr SendMessageW(IntPtr h, uint m, IntPtr w, IntPtr l);
-[DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr h, uint m, IntPtr w, IntPtr l);
-'@
-$env:WINDOLIVE_APP_TRACE = "1"
-$App = Start-Process -FilePath $Want -PassThru
-$env:WINDOLIVE_APP_TRACE = $null
-Start-Sleep -Seconds 8
-# A first start opens the short welcome tour; skipping it (as closing it
-# does) opens Settings, since there is no key yet.
-$Tour = [Wl.U]::FindWindowW("WindoliveTour", [NullString]::Value)
-$TourShown = $Tour -ne [IntPtr]::Zero -and [Wl.U]::IsWindowVisible($Tour)
-if ($TourShown) {
-  [void][Wl.U]::PostMessageW($Tour, 0x0010, [IntPtr]0, [IntPtr]0)  # WM_CLOSE
-  Start-Sleep -Seconds 2
-}
-$Settings = [Wl.U]::FindWindowW("WindoliveSettings", [NullString]::Value)
-$SettingsShown = $Settings -ne [IntPtr]::Zero -and [Wl.U]::IsWindowVisible($Settings)
-$FakeKey = "check-msi-key-0123456789abcdef"
-if ($SettingsShown) {
-  # Google Gemini is the first company; paste a key; Save (IDOK).
-  [void][Wl.U]::SendMessageW([Wl.U]::GetDlgItem($Settings, 200), 0x014E, [IntPtr]0, [IntPtr]0)  # CB_SETCURSEL
-  [void][Wl.U]::SendMessageW([Wl.U]::GetDlgItem($Settings, 201), 0x000C, [IntPtr]0, "setx GEMINI_API_KEY `"$FakeKey`"")  # WM_SETTEXT
-  [void][Wl.U]::SendMessageW($Settings, 0x0111, [IntPtr]1, [Wl.U]::GetDlgItem($Settings, 1))  # WM_COMMAND IDOK
-  Start-Sleep -Seconds 2
-  $SettingsHidden = -not [Wl.U]::IsWindowVisible($Settings)
-  # The talk shortcut, as Windows reports it (WM_HOTKEY, id 1).
-  $Main = [Wl.U]::FindWindowW("WindoliveMain", [NullString]::Value)
-  [void][Wl.U]::PostMessageW($Main, 0x0312, [IntPtr]1, [IntPtr]0)
-  # The brain starts again with the key (the first start of the bundled
-  # Python is slow on a fresh machine): wait for it, reading the log the way
-  # the app shares it.
-  for ($i = 0; $i -lt 120; $i++) {
-    Start-Sleep -Seconds 1
-    if ($App.HasExited) { break }
-    $f = [IO.File]::Open($AppLog, 'Open', 'Read', 'ReadWrite')
-    $text = (New-Object IO.StreamReader($f)).ReadToEnd()
-    $f.Dispose()
-    if ($text -match "planner: gemini" -and $text -match "bar: (No microphone|Listening)") { break }
-  }
-}
-# Starting it again from the Start menu while it runs opens its Settings
-# (no dead-end "already running" box) and the second start exits.
-$Second = Start-Process -FilePath $Want -PassThru
-Start-Sleep -Seconds 4
-$SecondExited = $Second.HasExited
-$Reopened = $SettingsShown -and [Wl.U]::IsWindowVisible($Settings)
-
-$Alive = -not $App.HasExited
-Stop-Process -Id $App.Id -Force -ErrorAction SilentlyContinue
-Get-Process -Name python -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$InstallDir*" } | Stop-Process -Force
-# Read once the app is gone: it keeps its log open for writing.
-Start-Sleep -Seconds 1
-$Started = if (Test-Path -LiteralPath $AppLog) { [IO.File]::ReadAllText($AppLog) } else { "" }
-if (-not $Alive -or $Started -match "panic") {
-  Write-Host "---- app.log (last 60 lines) ----"
-  ($Started -split "`r?`n" | Select-Object -Last 60) | ForEach-Object { Write-Host $_ }
-  Write-Host "---- end of app.log ----"
-}
-if (-not $Alive) { throw "the app exited at start (code $($App.ExitCode)). Log:`n$Started" }
-if ($Started -notmatch "Windolive app ") { throw "the app wrote no log at $AppLog" }
-if ($Started -match "cannot start|panic") { throw "the app could not start:`n$Started" }
-if ($Started -notmatch "ready: hotkey") { throw "the app did not finish starting:`n$Started" }
-if (-not $TourShown) { throw "the welcome tour did not open on the first start:`n$Started" }
-if (-not $SettingsShown) { throw "Settings did not open after the welcome tour:`n$Started" }
-if (-not $SettingsHidden) { throw "Save did not close Settings:`n$Started" }
-if ($Started -notmatch "a Google Gemini key was saved") { throw "Save did not keep the key:`n$Started" }
-if (-not (Test-Path -LiteralPath $Keys)) { throw "no saved keys at $Keys" }
-if ([IO.File]::ReadAllText($Keys) -match [regex]::Escape($FakeKey.Substring(0, 12))) { throw "the key is in clear at $Keys" }
-if ($Started -match [regex]::Escape($FakeKey)) { throw "the key is in the log" }
-if ($Started -notmatch "planner: gemini:gemini-4-carbon") { throw "the brain did not get the Gemini planner:`n$Started" }
-if ($Started -notmatch "bar: (No microphone|Listening)") { throw "the talk shortcut did nothing:`n$Started" }
-if (-not $SecondExited) { throw "a second start did not hand over to the running app" }
-if (-not $Reopened) { throw "a second start did not open Settings in the running app" }
-Write-Host "app: started, Settings saved an encrypted key, the talk shortcut answered, a second start opened Settings"
+# A first start as a new user would see it (first-start.ps1).
+. (Join-Path $PSScriptRoot "first-start.ps1")
+Test-FirstStart -Exe $Want -BrainDir $InstallDir `
+  -AppLog (Join-Path $env:LOCALAPPDATA "Windolive\app.log") `
+  -Keys (Join-Path $env:APPDATA "Windolive\keys.bin") `
+  -Start {
+    $env:WINDOLIVE_APP_TRACE = "1"
+    Start-Process -FilePath $Want
+    $env:WINDOLIVE_APP_TRACE = $null
+  } | Out-Null
 
 $Python = Join-Path $InstallDir "brain\python\python.exe"
 & $Python -I -B -c "import windolive.cli, pywintypes, win32api, win32con, win32job, mcp.os.win32.utilities; print('installed brain imports')"

@@ -19,6 +19,7 @@ pub mod launch;
 pub mod lessons;
 pub mod marks;
 pub mod monitor;
+pub mod package;
 pub mod paste;
 pub mod probe;
 pub mod radio;
