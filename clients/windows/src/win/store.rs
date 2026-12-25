@@ -1,7 +1,8 @@
 //! What the app keeps for the person on this PC: the keys pasted in Settings
 //! (encrypted with DPAPI for this Windows user, so another account or a copy
 //! of the file on another PC cannot read them) and the "start with Windows"
-//! entry (HKCU Run, no admin rights).
+//! entry (HKCU Run, no admin rights). The Microsoft Store copy asks Windows
+//! instead for what a package may not write itself (`super::package`).
 
 use std::path::PathBuf;
 
@@ -96,6 +97,9 @@ fn unprotect(sealed: &[u8]) -> Result<Vec<u8>, String> {
 
 /// Whether Windolive starts when the person signs in to Windows.
 pub fn starts_with_windows() -> bool {
+    if super::package::packaged() {
+        return super::package::starts_with_windows();
+    }
     // SAFETY: a size query of a value under HKCU; no buffer is written.
     let mut size = 0u32;
     let r = unsafe {
@@ -114,6 +118,9 @@ pub fn starts_with_windows() -> bool {
 
 /// Start (or stop starting) `exe` when the person signs in.
 pub fn set_starts_with_windows(on: bool, exe: &std::path::Path) -> Result<(), String> {
+    if super::package::packaged() {
+        return super::package::set_starts_with_windows(on);
+    }
     // SAFETY: HKCU values; `data` lives for the call.
     let r = unsafe {
         if on {
@@ -170,17 +177,27 @@ fn reg_text(root: HKEY, key: PCWSTR, value: PCWSTR) -> Option<String> {
 
 /// Windows' microphone privacy switches say no: for the whole PC (admin),
 /// for this user, or for desktop apps (Windolive is one). A missing value
-/// means allowed.
+/// means allowed. The Store copy has a switch of its own in Windows, which
+/// Windows answers for; the "desktop apps" switch is not about it.
 pub fn mic_blocked() -> bool {
     let deny = |root, key| reg_text(root, key, w!("Value")).is_some_and(|v| v.eq_ignore_ascii_case("Deny"));
-    deny(HKEY_LOCAL_MACHINE, MIC_STORE) || deny(HKEY_CURRENT_USER, MIC_STORE) || deny(HKEY_CURRENT_USER, MIC_DESKTOP)
+    let everyone = deny(HKEY_LOCAL_MACHINE, MIC_STORE) || deny(HKEY_CURRENT_USER, MIC_STORE);
+    if super::package::packaged() {
+        return super::package::mic_denied().unwrap_or(everyone);
+    }
+    everyone || deny(HKEY_CURRENT_USER, MIC_DESKTOP)
 }
 
 /// The person ticked "allow the microphone": turn on this user's two
 /// switches (microphone access, and desktop apps). Windows reads them on the
 /// next open of the mic, no restart. A whole-PC "Deny" set by an admin is
 /// left alone: `Err` says the person must change it in Windows Settings.
+/// So does the Store copy, always: Windows keeps a package's registry writes
+/// in a private copy, so its switch can only be turned by the person.
 pub fn allow_mic() -> Result<(), String> {
+    if super::package::packaged() {
+        return Err("the microphone switch of a Microsoft Store app is turned in Windows Settings".into());
+    }
     let data: Vec<u16> = "Allow".encode_utf16().chain(std::iter::once(0)).collect();
     for key in [MIC_STORE, MIC_DESKTOP] {
         // SAFETY: HKCU values; `data` lives for the call.

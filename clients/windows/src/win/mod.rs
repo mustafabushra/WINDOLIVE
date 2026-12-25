@@ -19,6 +19,7 @@ pub mod launch;
 pub mod lessons;
 pub mod marks;
 pub mod monitor;
+pub mod package;
 pub mod paste;
 pub mod probe;
 pub mod radio;
@@ -39,7 +40,7 @@ pub mod window;
 use windolive_client_core::aside::{Aside, Near};
 use windolive_client_core::backend::Backends;
 use windolive_client_core::privacy::TargetBinding;
-use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
+use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoIncrementMTAUsage, CoInitializeEx};
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
 
 use crate::winlist;
@@ -57,6 +58,21 @@ pub fn init() -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Call before a Windows Runtime class is used on a thread that ends after
+/// the call (the Bluetooth switch, the Store package's questions). The
+/// `windows` crate keeps each class's factory for the life of the process,
+/// while Windows unloads the code behind it when the last thread of the
+/// shared COM apartment ends: the next use then jumped into unloaded code
+/// and the app died (seen in the Store package's install check, on the
+/// second question). This keeps the apartment, once, until the process ends.
+pub fn keep_windows_runtime() {
+    static KEPT: std::sync::Once = std::sync::Once::new();
+    KEPT.call_once(|| {
+        // SAFETY: no arguments; the cookie is never given back, on purpose.
+        let _ = unsafe { CoIncrementMTAUsage() };
+    });
 }
 
 /// The app instance for `--private NAME`: the process of the topmost visible
