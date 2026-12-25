@@ -105,6 +105,14 @@ function Test-FirstStart {
   }
 
   $Alive = $App -and -not $App.HasExited
+  if (-not $Alive) {
+    # What the check saw, and what Windows recorded if the app crashed.
+    Write-Host "app found: $([bool] $App); tour shown: $TourShown; Settings shown: $SettingsShown; saved: $SettingsHidden; second start exited: $SecondExited"
+    if ($App) { Write-Host "app process $($App.Id): exited $($App.HasExited), code $($App.ExitCode)" }
+    Get-WinEvent -FilterHashtable @{ LogName = "Application"; Level = 1, 2; StartTime = (Get-Date).AddMinutes(-5) } -ErrorAction SilentlyContinue |
+      Where-Object { $_.Message -match "windolive" } | Select-Object -First 4 |
+      ForEach-Object { Write-Host "Windows event $($_.Id) ($($_.ProviderName)): $($_.Message)" }
+  }
   # Only what this check started.
   Get-App | Stop-Process -Force -ErrorAction SilentlyContinue
   Get-CimInstance -ClassName Win32_Process -Filter "Name = 'python.exe'" -ErrorAction SilentlyContinue |
