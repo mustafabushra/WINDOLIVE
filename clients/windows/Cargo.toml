@@ -3,7 +3,7 @@ name = "windolive-windows"
 description = "Windolive client for Windows"
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
+rust-version = "1.91" # sonora
 license.workspace = true
 publish.workspace = true
 build = "build.rs"
@@ -28,6 +28,11 @@ path = "src/bin/fixture.rs"
 windolive-client-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+# The echo canceller of WebRTC (AEC3) in Rust, for Live: takes the app's own
+# voice out of the microphone's sound. Pinned exactly. Checked: 0.3.0,
+# published 2026-11-07, BSD-3-Clause (its notice ships in the MSI,
+# packaging/THIRD-PARTY-NOTICES.txt), no build script.
+sonora = "=0.3.0"
 
 # Microsoft's own projection of the Windows API, pinned exactly (Cargo.lock
 # holds every transitive crate with its checksum). Only the features used.
@@ -41,6 +46,8 @@ features = [
     "Graphics_Capture",
     "Graphics_DirectX",
     "Graphics_DirectX_Direct3D11",
+    "Devices_Radios",
+    "Foundation_Collections",
     "Win32_Devices_Display",
     "Win32_Foundation",
     "Win32_Graphics_Direct3D",
@@ -53,6 +60,8 @@ features = [
     "Win32_Graphics_Imaging",
     "Win32_Media",
     "Win32_Media_Audio",
+    "Win32_Media_MediaFoundation",
+    "Win32_Media_Audio_Endpoints",
     "Win32_Security",
     "Win32_Storage_EnhancedStorage",
     "Win32_Storage_FileSystem",

@@ -50,6 +50,9 @@ pub const ID_S_SILENT: i32 = 220;
 pub const ID_S_COUNT: i32 = 221;
 pub const ID_S_TOUR: i32 = 216;
 pub const ID_S_CMDLOG: i32 = 217;
+pub const ID_S_MEMORY: i32 = 222;
+pub const ID_S_PROBLEMS: i32 = 223;
+pub const ID_S_UPDATE: i32 = 224;
 pub const ID_S_MODEL_NOTE: i32 = 218;
 pub const ID_S_VOICE_NOTE: i32 = 219;
 /// Static control styles (winuser.h), kept here rather than pull in a
@@ -207,7 +210,7 @@ thread_local! {
 }
 
 /// The sections: (title, line under it, glyph).
-const PAGES: [(&str, &str, char); 5] = [
+const PAGES: [(&str, &str, char); 6] = [
     (
         "AI model",
         "Windolive thinks with the AI company you choose. Your key stays on this PC.",
@@ -224,7 +227,12 @@ const PAGES: [(&str, &str, char); 5] = [
         "What Windolive may do on your PC, and when it asks first.",
         '\u{EA18}',
     ),
-    ("General", "Language, starting with Windows, and help.", '\u{E713}'),
+    ("General", "Language and starting with Windows.", '\u{E713}'),
+    (
+        "More",
+        "What I remember, what I did, what went wrong, updates and help.",
+        '\u{E712}',
+    ),
 ];
 
 // Logical sizes (96 DPI).
@@ -502,15 +510,7 @@ pub fn create(instance: HINSTANCE, version: &str) -> Result<SettingsUi, String> 
 versions. Nothing about you or this PC is sent.",
             ID_S_COUNT,
         );
-        let tour = button("Show the welcome tour", ID_S_TOUR, Role::Secondary);
-        let cmdlog = button("Open the command log", ID_S_CMDLOG, Role::Secondary);
         let action_w = |t: &str| px(44) + ui::width_of(fonts.button, &tr(t));
-        let log_note = label(
-            "What Windolive heard and did in this session, in your language. Kept only until you quit.",
-            Role::Note,
-            -1,
-            fonts.note,
-        );
         let keys_info = label(
             "Keys are kept encrypted for your Windows account on this PC, and are only sent to the company \
 they belong to.",
@@ -538,19 +538,36 @@ they belong to.",
                     switch: count,
                 },
             ],
-            vec![
-                Row::Action {
-                    button: tour,
-                    width: action_w("Show the welcome tour"),
-                    note: None,
-                },
-                Row::Action {
-                    button: cmdlog,
-                    width: action_w("Open the command log"),
-                    note: Some(log_note),
-                },
-            ],
             vec![Row::Info { text: keys_info }],
+        ];
+        // ---- More: what the icon's menu used to hold.
+        let action = |text: &'static str, id: i32, note: &str| Row::Action {
+            button: button(text, id, Role::Secondary),
+            width: action_w(text),
+            note: (!note.is_empty()).then(|| label(note, Role::Note, -1, fonts.note)),
+        };
+        pages[5].cards = vec![
+            vec![
+                action(
+                    "My memory",
+                    ID_S_MEMORY,
+                    "Your own words and the programs you prefer. Your word wins over mine.",
+                ),
+                action(
+                    "See what Windolive did",
+                    ID_S_CMDLOG,
+                    "What Windolive heard and did in this session, in your language.",
+                ),
+                action(
+                    "Recent problems",
+                    ID_S_PROBLEMS,
+                    "What you asked that did not work, and why. The last 5 runs, on this PC only.",
+                ),
+            ],
+            vec![
+                action("Check for updates now", ID_S_UPDATE, ""),
+                action("Show the welcome tour", ID_S_TOUR, ""),
+            ],
         ];
         let save = button("Save", IDOK.0, Role::Primary);
         let cancel = button("Cancel", IDCANCEL.0, Role::Secondary);

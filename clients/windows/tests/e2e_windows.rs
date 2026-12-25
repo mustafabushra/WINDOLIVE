@@ -458,6 +458,8 @@ fn drive_clicks_and_types_into_the_fixture_with_sendinput() {
     use windows::core::w;
 
     win::init().unwrap();
+    // As in the app: longer than a second, a line needs the hooks.
+    let _monitor = win::monitor::Monitor::start().unwrap();
     let fx = fixture();
     let deadline = Instant::now() + Duration::from_secs(10);
     let target = loop {
@@ -488,6 +490,20 @@ fn drive_clicks_and_types_into_the_fixture_with_sendinput() {
         ]
     };
     let mut b = win::backends(Some(target), false).unwrap();
+    // The fixture has to be in front, as the app the person works in is. A
+    // window started right after another program closed (a browser, in the
+    // test before this one) is not always given the front by Windows.
+    let until = Instant::now() + Duration::from_secs(5);
+    while win::window::front() != main.0 as isize && Instant::now() < until {
+        let _ = win::window::switch_to(main);
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert_eq!(
+        win::window::front(),
+        main.0 as isize,
+        "the fixture is not in front: {:?}",
+        win::window::list()
+    );
     let mut events = click(fx_, fy);
     events.push(PlannedEvent::Unicode {
         text: "hello drive".into(),
@@ -501,6 +517,156 @@ fn drive_clicks_and_types_into_the_fixture_with_sendinput() {
         .expect("the fixture saw no press");
     assert_eq!(pressed, "pressed name=hello drive");
     assert!(b.input.held().is_empty(), "nothing stays held");
+
+    // The button has the keyboard now and takes no text. The line says so
+    // instead of going on into nothing, and the person's clipboard is back.
+    let had = format!("copied before the fixture, {}", std::process::id());
+    assert!(win::paste::put(&had), "the clipboard could not be set");
+    let text = || PlannedEvent::Unicode {
+        text: "nobody reads this".into(),
+    };
+    let none = b.input.post(&[text()], Mode::Drive, Some(target)).unwrap_err();
+    assert!(none.starts_with("type_not_taken"), "{none}");
+    let holds = win::paste::keep().and_then(|kept| kept.text());
+    assert_eq!(holds.as_deref(), Some(had.as_str()));
+    // The field takes it: known from its read, long before the 3 s.
+    b.input
+        .post(&click(fx_, fy), Mode::Drive, Some(target))
+        .expect("the field could not be clicked");
+    let began = Instant::now();
+    assert_eq!(b.input.post(&[text()], Mode::Drive, Some(target)).unwrap(), "paste");
+    assert!(began.elapsed() < Duration::from_secs(2), "{:?}", began.elapsed());
+    b.input.post(&click(bx, by), Mode::Drive, Some(target)).unwrap();
+    let pressed = fx
+        .out
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the fixture saw no press");
+    assert!(pressed.contains("nobody reads this"), "{pressed}");
+}
+
+/// 0.9.18: a program that hung in front held the whole app for 24 to 84 s a
+/// turn. With a window that stops answering for a minute, frames go on, the
+/// brain is told that its controls could not be read, a press says that it
+/// did not begin, and another command and a stop are handled.
+#[test]
+fn a_hung_window_in_front_does_not_hold_the_app() {
+    if !enabled() {
+        return;
+    }
+    use serde_json::{Value, json};
+    use windolive_client_core::transport::{Incoming, Transport, mem_pair};
+    use windows::Win32::UI::WindowsAndMessaging::FindWindowW;
+    use windows::core::w;
+
+    win::init().unwrap();
+    let mut fx = fixture();
+    // SAFETY: finds the fixture's own top-level window.
+    let main = unsafe { FindWindowW(w!("WindoliveFixture"), None) }.expect("the fixture window");
+    let until = Instant::now() + Duration::from_secs(5);
+    while win::window::front() != main.0 as isize && Instant::now() < until {
+        let _ = win::window::switch_to(main);
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert_eq!(win::window::front(), main.0 as isize, "the fixture is not in front");
+
+    let (client_end, mut brain) = mem_pair();
+    let say = |brain: &mut windolive_client_core::transport::MemTransport, kind: &str, data: Value| {
+        let env = json!({"type": kind, "id": "e", "session": "s", "ts": 1.0, "data": data});
+        brain.send_text(env.to_string()).unwrap();
+    };
+    say(&mut brain, "session.created", json!({"session": "s", "brain": "test"}));
+    let mut cfg = ClientConfig::new(CLIENT_NAME);
+    cfg.mode = Mode::Drive;
+    cfg.drive_consent = true;
+    let mut c = Client::new(cfg, client_end, win::backends(None, false).unwrap());
+    c.start(Duration::from_secs(5)).unwrap();
+
+    // The loop as the app runs it: a message, then a frame twice a second.
+    // Returns what the brain heard and the longest single turn.
+    let mut last = Instant::now() - Duration::from_secs(1);
+    let mut turn = |c: &mut Client<_>, brain: &mut windolive_client_core::transport::MemTransport, kind: &str| {
+        let (start, mut longest) = (Instant::now(), Duration::ZERO);
+        loop {
+            let one = Instant::now();
+            if last.elapsed() > Duration::from_millis(500) {
+                c.capture_once().unwrap();
+                last = Instant::now();
+            }
+            c.pump(Duration::from_millis(40)).unwrap();
+            longest = longest.max(one.elapsed());
+            while let Some(m) = brain.recv(Duration::ZERO).unwrap() {
+                if let Incoming::Text(t) = m {
+                    let v: Value = serde_json::from_str(&t).unwrap();
+                    if v["type"] == kind {
+                        return (v["data"].clone(), start.elapsed(), longest);
+                    }
+                }
+            }
+            assert!(start.elapsed() < Duration::from_secs(15), "no {kind}: {:?}", c.log);
+        }
+    };
+
+    say(&mut brain, "ax.query", json!({"query_id": "q1", "wait_ms": 1700}));
+    // The first query has no frame to be numbered in.
+    let _ = turn(&mut c, &mut brain, "media.frame.meta");
+    say(&mut brain, "ax.query", json!({"query_id": "q2", "wait_ms": 1700}));
+    let table = loop {
+        let (r, _, _) = turn(&mut c, &mut brain, "ax.result");
+        if r["query_id"] == "q2" {
+            break r;
+        }
+    };
+    let button = table["elements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["title"] == "Press me");
+    let n = button.unwrap_or_else(|| panic!("no button in {table}"))["n"].clone();
+
+    {
+        use std::io::Write;
+        writeln!(fx._proc.0.stdin.as_mut().unwrap(), "hang 60000").unwrap();
+    }
+    assert_eq!(fx.out.recv_timeout(Duration::from_secs(5)).unwrap(), "hangs");
+
+    let focus = Instant::now();
+    let _ = win::ax::focused_text();
+    let focus = focus.elapsed();
+    say(&mut brain, "ax.query", json!({"query_id": "q3", "wait_ms": 1700}));
+    let (r, told, longest) = turn(&mut c, &mut brain, "ax.result");
+    println!("hung window: focused text {focus:?}, told after {told:?}, longest turn {longest:?}");
+    assert_eq!((&r["query_id"], &r["unread"]), (&json!("q3"), &json!(true)), "{r}");
+    assert!(told < Duration::from_millis(3500), "{told:?}");
+    assert!(
+        longest < Duration::from_millis(2000),
+        "one turn of the loop took {longest:?}"
+    );
+    assert!(focus < Duration::from_millis(2500), "{focus:?}");
+
+    let line = |id: &str, line: &str| {
+        json!({"cmds": [{"cmd_id": id, "line": line, "mode": "drive",
+        "element": {"table": table["table"], "n": n}}]})
+    };
+    say(&mut brain, "computer.commands", line("c1", &format!("press #{n}")));
+    let (r, took, _) = turn(&mut c, &mut brain, "computer.command.results");
+    println!("press at a hung window: {} after {took:?}", r["results"][0]["error"]);
+    assert_eq!(r["results"][0]["error"], "app_busy: not started");
+    assert!(took < Duration::from_secs(6), "{took:?}");
+
+    // Another command, and a stop, as if nothing were wrong.
+    say(
+        &mut brain,
+        "computer.commands",
+        json!({"cmds": [{"cmd_id": "c2", "line": "wait 20000"}]}),
+    );
+    say(&mut brain, "computer.stop", json!({"stop_id": 5}));
+    let (r, took, _) = turn(&mut c, &mut brain, "computer.stopped");
+    println!("stop with a hung window in front: {took:?}");
+    assert_eq!(r["stop_id"], 5);
+    assert!(took < Duration::from_millis(2000), "{took:?}");
+    let slow = c.log.iter().find(|l| l.starts_with("slow window: "));
+    assert!(slow.is_some_and(|l| l.contains("windolive-fixture")), "{:?}", c.log);
+    assert!(fx.out.try_recv().is_err(), "the button was never pressed");
 }
 
 /// `window ...` and `open ...` for real, by name: what a person asks for in
@@ -555,6 +721,554 @@ fn windows_are_changed_by_name_and_checked() {
         assert!(Instant::now() < until, "it closed");
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+/// `window volume "50"` is fifty on the slider, read back from Windows; a PC
+/// with no sound output (this runner has none unless one is installed) is
+/// told so, never "done".
+#[test]
+fn the_sound_is_set_to_the_level_that_was_said() {
+    if !enabled() {
+        return;
+    }
+    win::init().unwrap();
+    let mut b = win::backends(None, false).unwrap();
+    let Some((was, muted)) = win::sound::now() else {
+        eprintln!("window volume: NOT TESTED on a sound output, there is none here");
+        for (action, level) in [("volume", "50"), ("mute", ""), ("unmute", "")] {
+            assert!(b.input.window(action, level).unwrap_err().starts_with("volume:"));
+        }
+        return;
+    };
+    let mut run = |action: &str, level: &str| {
+        let since = Instant::now();
+        let r = b.input.window(action, level);
+        eprintln!("window {action} {level:?}: {r:?} in {} ms", since.elapsed().as_millis());
+        r.unwrap();
+        win::sound::now().unwrap()
+    };
+    let near = |(level, muted): (u8, bool), aim: u8| assert!(level.abs_diff(aim) <= 2 && !muted, "{level} for {aim}");
+    near(run("volume", "50"), 50);
+    near(run("volume", "+10"), 60);
+    near(run("volume", "up 80"), 80);
+    near(run("volume", "down 20"), 20);
+    near(run("volume", "back"), 80);
+    assert!(run("mute", "").1);
+    assert!(run("mute", "").1, "asking twice does not turn it on");
+    near(run("volume", "30"), 30); // and it is heard again
+    run("volume", &was.to_string());
+    run(if muted { "mute" } else { "unmute" }, "");
+}
+
+/// "Put this file in Documents": the file selected in the folder in front is
+/// moved by Windows, arrives, and never replaces the one that is there. A
+/// drag did none of that on a user's PC, and was reported as done.
+#[test]
+fn the_selected_file_is_moved_and_never_replaces_another() {
+    if !enabled() {
+        return;
+    }
+    win::init().unwrap();
+    let mut b = win::backends(None, false).unwrap();
+    let id = std::process::id();
+    let home = PathBuf::from(std::env::var("USERPROFILE").unwrap());
+    // Not the temp folder: its path here has a short name (RUNNER~1) in it.
+    let from = home.join(format!("windolive-move-{id}"));
+    std::fs::create_dir_all(&from).unwrap();
+    let documents = home.join("Documents");
+    std::fs::create_dir_all(&documents).unwrap();
+    let (file, there) = (from.join(format!("w{id}.txt")), documents.join(format!("w{id}.txt")));
+    std::fs::write(&file, "new").unwrap();
+    std::fs::write(&there, "old").unwrap();
+    assert!(win::shell::reveal(&file));
+    let start = Instant::now();
+    let mut said = String::new();
+    // The folder's window opens first, its selection comes a moment later.
+    let copied = loop {
+        match b.input.window("copy_files", "Documents") {
+            Ok(via) => break via,
+            Err(e) if e.starts_with("files_") && start.elapsed() < Duration::from_secs(30) => {
+                let now = format!("{e}, in front: {}", win::shell::front_class());
+                if now != said {
+                    eprintln!("after {} ms: {now}", start.elapsed().as_millis());
+                    said = now;
+                }
+                std::thread::sleep(Duration::from_millis(300))
+            }
+            Err(e) => panic!("{e}: {:?}", win::window::list()),
+        }
+    };
+    assert_eq!(copied, "files-copy");
+    assert!(file.exists(), "a copy leaves it where it was");
+    let since = Instant::now();
+    assert_eq!(b.input.window("move_files", "Documents").unwrap(), "files-move");
+    eprintln!("window move_files: {} ms", since.elapsed().as_millis());
+    assert!(!file.exists());
+    assert_eq!(std::fs::read_to_string(&there).unwrap(), "old", "never replaced");
+    let ours: Vec<_> = std::fs::read_dir(&documents)
+        .unwrap()
+        .flatten()
+        .filter(|f| f.file_name().to_string_lossy().starts_with(&format!("w{id}")))
+        .map(|f| f.path())
+        .collect();
+    assert_eq!(ours.len(), 3, "the old one, the copy and the moved one: {ours:?}");
+    let e = b.input.window("move_files", "Documents").unwrap_err();
+    assert!(e.starts_with("files_none"), "nothing is selected any more: {e}");
+    // A folder that is none of the user's is not found, and a path is refused.
+    let e = b.input.window("move_files", "Windows").unwrap_err();
+    assert!(e.starts_with("files_folder"), "{e}");
+    let e = b.input.window("move_files", r"C:\Windows").unwrap_err();
+    assert!(e.starts_with("files_place"), "{e}");
+    for f in ours {
+        std::fs::remove_file(f).unwrap();
+    }
+    let _ = b.input.window("close", from.file_name().unwrap().to_str().unwrap());
+    let _ = std::fs::remove_dir_all(&from);
+}
+
+/// A file is moved and the same is asked again at once, many times: each
+/// time the answer is "nothing is selected", never "the folder could not be
+/// read". Windows CI once got the second, from an Explorer that was still
+/// taking the moved file out of its list. The count printed at the end says
+/// how often the selection emptied between its count and its fetch here.
+#[test]
+fn asking_again_right_after_a_move_is_answered_every_time() {
+    if !enabled() {
+        return;
+    }
+    win::init().unwrap();
+    let mut b = win::backends(None, false).unwrap();
+    let id = std::process::id();
+    let home = PathBuf::from(std::env::var("USERPROFILE").unwrap());
+    let from = home.join(format!("windolive-again-{id}"));
+    std::fs::create_dir_all(&from).unwrap();
+    let documents = home.join("Documents");
+    std::fs::create_dir_all(&documents).unwrap();
+    let before = win::files::emptied();
+    let mut wrong = Vec::new();
+    for round in 0..25 {
+        let name = format!("a{id}-{round}.txt");
+        let file = from.join(&name);
+        std::fs::write(&file, "x").unwrap();
+        assert!(win::shell::reveal(&file));
+        let start = Instant::now();
+        // The folder's window opens first, its selection comes a moment later.
+        loop {
+            match b.input.window("move_files", "Documents") {
+                Ok(via) => break assert_eq!(via, "files-move"),
+                Err(e) if e.starts_with("files_") && start.elapsed() < Duration::from_secs(30) => {
+                    std::thread::sleep(Duration::from_millis(200))
+                }
+                Err(e) => panic!("round {round}: {e}: {:?}", win::window::list()),
+            }
+        }
+        let e = b.input.window("move_files", "Documents").unwrap_err();
+        if !e.starts_with("files_none") {
+            wrong.push(format!("round {round}: {e}"));
+        }
+        let _ = std::fs::remove_file(documents.join(&name));
+        // A new window each round, as the person's is: a file written into
+        // a folder that is already open was not listed there for 30 s here.
+        let _ = b.input.window("close", from.file_name().unwrap().to_str().unwrap());
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    eprintln!(
+        "the selection emptied between count and fetch {} times in 25 rounds",
+        win::files::emptied() - before
+    );
+    let _ = std::fs::remove_dir_all(&from);
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// "Delete the folder X": that one by its name, to the Recycle Bin, and it is
+/// gone from the desktop; what is selected or beside it is never touched
+/// (0.9.12: a Delete key on whatever was selected, and "deleted" said of a
+/// folder that was still there).
+#[test]
+fn a_folder_is_deleted_by_its_name_to_the_recycle_bin() {
+    if !enabled() {
+        return;
+    }
+    win::init().unwrap();
+    let mut b = win::backends(None, false).unwrap();
+    let id = std::process::id();
+    let home = PathBuf::from(std::env::var("USERPROFILE").unwrap());
+    let desktop = home.join("Desktop");
+    std::fs::create_dir_all(&desktop).unwrap();
+    let name = format!("التجربة {id}");
+    let (gone, kept) = (desktop.join(&name), desktop.join(format!("kept {id}")));
+    std::fs::create_dir_all(&gone).unwrap();
+    std::fs::write(gone.join("a.txt"), "a").unwrap();
+    std::fs::create_dir_all(&kept).unwrap();
+    let before = win::files::in_bin();
+    let start = Instant::now();
+    assert_eq!(
+        b.input.window("delete_files", &format!("Desktop/{name}")).unwrap(),
+        "files-delete"
+    );
+    eprintln!("delete by name: {} ms", start.elapsed().as_millis());
+    assert!(!gone.exists(), "it is gone from the desktop");
+    assert!(kept.exists(), "nothing else was touched");
+    let after = win::files::in_bin();
+    eprintln!("in the Recycle Bin: {before:?} -> {after:?}");
+    assert!(after > before, "it went to the Recycle Bin, not away for good");
+    // Asked again, and for a thing that is not there: nothing is deleted.
+    for line in [format!("Desktop/{name}"), format!("Files/no such thing {id}")] {
+        let e = b.input.window("delete_files", &line).unwrap_err();
+        assert!(e.starts_with("files_missing"), "{e}");
+    }
+    assert!(b.input.window("delete_files", "Desktop").is_err());
+    assert!(kept.exists() && desktop.exists());
+    let _ = std::fs::remove_dir_all(&kept);
+}
+
+/// "Move X from the desktop to Downloads": that one, whatever is in front,
+/// once; asked again it says where it is and touches nothing.
+#[test]
+fn a_file_is_moved_by_its_name() {
+    if !enabled() {
+        return;
+    }
+    win::init().unwrap();
+    let mut b = win::backends(None, false).unwrap();
+    let id = std::process::id();
+    let home = PathBuf::from(std::env::var("USERPROFILE").unwrap());
+    let (desktop, downloads) = (home.join("Desktop"), home.join("Downloads"));
+    std::fs::create_dir_all(&desktop).unwrap();
+    std::fs::create_dir_all(&downloads).unwrap();
+    let name = format!("صور المعرض {id}");
+    let (here, there) = (desktop.join(&name), downloads.join(&name));
+    std::fs::create_dir_all(&here).unwrap();
+    std::fs::write(here.join("a.txt"), "a").unwrap();
+    let other = desktop.join(format!("other {id}"));
+    std::fs::create_dir_all(&other).unwrap();
+    let line = format!("Desktop/{name} > Downloads");
+    let start = Instant::now();
+    assert_eq!(b.input.window("move_files", &line).unwrap(), "files-move");
+    eprintln!("move by name: {} ms", start.elapsed().as_millis());
+    assert!(there.join("a.txt").exists() && !here.exists());
+    let e = b.input.window("move_files", &line).unwrap_err();
+    assert!(e.starts_with("files_same"), "{e}");
+    let e = b
+        .input
+        .window("move_files", "Desktop/no such thing > Downloads")
+        .unwrap_err();
+    assert!(e.starts_with("files_missing"), "{e}");
+    assert!(other.exists(), "nothing else was touched");
+    let start = Instant::now();
+    let shown = b.input.window("show_moved", "");
+    // A new name, its ending kept, never one that is taken, and back again.
+    let inside = |n: &str| there.join(n);
+    std::fs::write(inside("b.txt"), "b").unwrap();
+    let rename = |b: &mut windolive_client_core::backend::Backends, old: &str, new: &str| {
+        let line = format!("Downloads/{name}/{old} > {new}");
+        b.input.window("rename_file", &line)
+    };
+    assert_eq!(rename(&mut b, "a", "التقرير النهائي").unwrap(), "files-rename");
+    assert!(inside("التقرير النهائي.txt").exists() && !inside("a.txt").exists());
+    let e = rename(&mut b, "b", "التقرير النهائي").unwrap_err();
+    assert!(e.starts_with("files_taken"), "{e}");
+    assert_eq!(std::fs::read_to_string(inside("التقرير النهائي.txt")).unwrap(), "a");
+    let e = rename(&mut b, "b 2", "c").unwrap_err();
+    assert!(e.starts_with("files_missing"), "{e}");
+    assert_eq!(b.input.window("rename_back", "").unwrap(), "files-rename");
+    assert!(inside("a.txt").exists() && inside("b.txt").exists());
+    eprintln!("show moved: {shown:?} in {} ms", start.elapsed().as_millis());
+    assert_eq!(shown.unwrap(), "files-shown");
+    let _ = b.input.window("close", "Downloads");
+    std::fs::remove_dir_all(&there).unwrap();
+    std::fs::remove_dir_all(&other).unwrap();
+}
+
+/// "The latest file": by the file's own time, the hidden and the unfinished
+/// left out, one folder down when the folder itself has none; its name is
+/// then what every other line takes.
+#[test]
+fn the_latest_file_is_told_by_its_time_and_selected() {
+    if !enabled() {
+        return;
+    }
+    win::init().unwrap();
+    let mut b = win::backends(None, false).unwrap();
+    let name = format!("latest {}", std::process::id());
+    let dir = PathBuf::from(std::env::var("USERPROFILE").unwrap())
+        .join("Desktop")
+        .join(&name);
+    std::fs::create_dir_all(dir.join("inner")).unwrap();
+    for (n, file) in ["z 9.png", "inner/deep.pdf", "a 1.png", "b.txt", "c.crdownload"]
+        .iter()
+        .enumerate()
+    {
+        std::thread::sleep(Duration::from_millis(30));
+        std::fs::write(dir.join(file), n.to_string()).unwrap();
+    }
+    let ask = |b: &mut windolive_client_core::backend::Backends, kind: &str| {
+        let via = b.input.window("latest_file", &format!("Desktop/{name}/{kind}"))?;
+        let found = b.input.device().and_then(|d| d.found).expect("the file's name");
+        assert_eq!(via, "files-latest");
+        assert!(b.input.device().unwrap().found.is_none(), "told once");
+        Ok::<_, String>(found)
+    };
+    let image = ask(&mut b, "image").unwrap();
+    assert_eq!(image.name, format!("Desktop/{name}/a 1.png"));
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    assert!((now.as_secs_f64() - image.at).abs() < 60.0, "{image:?}");
+    assert_eq!(ask(&mut b, "file").unwrap().name, format!("Desktop/{name}/b.txt"));
+    assert_eq!(
+        ask(&mut b, "pdf").unwrap().name,
+        format!("Desktop/{name}/inner/deep.pdf")
+    );
+    assert!(ask(&mut b, "video").unwrap_err().starts_with("files_no_latest"));
+    let start = Instant::now();
+    let shown = b.input.window("select_file", &image.name);
+    eprintln!("select file: {shown:?} in {} ms", start.elapsed().as_millis());
+    let sorted = b.input.window("sort_date", &format!("Desktop/{name}"));
+    let _ = b.input.window("close", &name);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(shown.unwrap(), "files-shown");
+    sorted.unwrap();
+}
+
+/// Win+PrintScreen counts only with its file. Whether this machine saves one
+/// is Windows' business; what is said has to be what happened.
+#[test]
+fn a_screenshot_is_taken_only_when_its_file_is_there() {
+    if !enabled() {
+        return;
+    }
+    use windolive_client_core::plan::PlannedEvent;
+
+    win::init().unwrap();
+    let _monitor = win::monitor::Monitor::start().unwrap();
+    let mut b = win::backends(None, false).unwrap();
+    let last = |b: &mut windolive_client_core::backend::Backends| {
+        let _ = b.input.window("latest_file", "Files/screenshot");
+        b.input.device().and_then(|d| d.found)
+    };
+    let before = last(&mut b);
+    let (cmd, shot) = ("cmd".to_string(), "printscreen".to_string());
+    let keys = [
+        PlannedEvent::KeyDown { key: cmd.clone() },
+        PlannedEvent::KeyDown { key: shot.clone() },
+        PlannedEvent::KeyUp { key: shot },
+        PlannedEvent::KeyUp { key: cmd },
+    ];
+    let taken = b.input.post(&keys, Mode::Drive, None);
+    let after = last(&mut b);
+    eprintln!("screenshot: {taken:?}; before {before:?}, after {after:?}");
+    match taken {
+        Ok(via) => {
+            assert_eq!(via, "picture-saved");
+            assert_ne!(before, after);
+        }
+        Err(e) => {
+            assert!(e.starts_with("shot_none"), "{e}");
+            assert_eq!(before, after);
+        }
+    }
+}
+
+/// "Put it in the folder X" where X is a folder the user made, by its name
+/// alone or inside another one: moved, copied, opened, and never renamed.
+#[test]
+fn files_go_into_a_folder_the_user_made() {
+    if !enabled() {
+        return;
+    }
+    win::init().unwrap();
+    let mut b = win::backends(None, false).unwrap();
+    let id = std::process::id();
+    let desktop = PathBuf::from(std::env::var("USERPROFILE").unwrap()).join("Desktop");
+    std::fs::create_dir_all(&desktop).unwrap();
+    let trip = format!("رحلة {id}");
+    let dir = desktop.join(&trip);
+    b.input.open(&format!("Desktop new folder {trip}")).unwrap();
+    assert!(dir.is_dir());
+    b.input.open(&format!("Desktop/{trip} new folder inner")).unwrap();
+    assert!(dir.join("inner").is_dir());
+    let name = format!("w{id}");
+    std::fs::write(desktop.join(format!("{name}.txt")), "x").unwrap();
+    let start = Instant::now();
+    let line = format!("Desktop/{name} > Files/{trip}");
+    assert_eq!(b.input.window("move_files", &line).unwrap(), "files-move");
+    eprintln!("move into a made folder: {} ms", start.elapsed().as_millis());
+    let there = dir.join(format!("{name}.txt"));
+    assert!(there.exists() && !desktop.join(format!("{name}.txt")).exists());
+    // Asked again: it is there already, and the answer names the folder.
+    let e = b.input.window("move_files", &line).unwrap_err();
+    assert!(e.starts_with("files_same") && e.contains(&trip), "{e}");
+    let line = format!("Files/{name} > Desktop/{trip}/inner");
+    assert_eq!(b.input.window("copy_files", &line).unwrap(), "files-copy");
+    assert!(there.exists() && dir.join("inner").join(format!("{name}.txt")).exists());
+    let e = b
+        .input
+        .window(
+            "move_files",
+            &format!("Desktop/{trip}/{name} > Files/no such folder {id}"),
+        )
+        .unwrap_err();
+    assert!(e.starts_with("files_folder"), "{e}");
+    assert!(there.exists(), "nothing moved");
+    for target in [format!("Desktop/{trip}"), format!("Files/{trip}"), trip.clone()] {
+        b.input.open(&target).unwrap_or_else(|e| panic!("{target}: {e}"));
+        let until = Instant::now() + Duration::from_secs(10);
+        while !win::window::list()
+            .iter()
+            .any(|(_, w)| w.folder && w.title.contains(&trip))
+        {
+            assert!(Instant::now() < until, "{target}: {:?}", win::window::list());
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let showing = win::window::list()
+            .iter()
+            .filter(|(h, w)| w.folder && win::shell::shows(*h, &dir))
+            .count();
+        assert_eq!(showing, 1, "{target}: a folder that is open is shown, not opened again");
+        b.input.window("close", &trip).unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    let _ = b.input.window("close", "Desktop");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The screen itself is recorded, the desktop included: a video is there when
+/// it ends, and it is the last recording. With nothing being recorded, "stop"
+/// presses nothing and says so.
+#[test]
+fn the_screen_is_recorded_and_the_video_is_there() {
+    if !enabled() {
+        return;
+    }
+    win::init().unwrap();
+    let mut b = win::backends(None, false).unwrap();
+    // What every command result carries (CommandResult.device): the state
+    // the brain goes by comes from the recorder, at each moment.
+    assert_eq!(b.input.device().and_then(|d| d.recording), Some(false));
+    let e = b.input.window("record_stop", "").unwrap_err();
+    assert!(e.starts_with("recording_none"), "{e}");
+    assert_eq!(
+        b.input.device().and_then(|d| d.recording),
+        Some(false),
+        "a refused stop changes nothing"
+    );
+    let start = Instant::now();
+    let started = b.input.window("record_start", "");
+    if started.is_err() {
+        // The recorder's own reason is in the app's log, not in the answer
+        // (which is about the fallback that was tried after it).
+        let log = PathBuf::from(std::env::var("LOCALAPPDATA").unwrap())
+            .join("Windolive")
+            .join("app.log");
+        let said = std::fs::read_to_string(&log).unwrap_or_default();
+        for line in said.lines().filter(|l| l.contains("recorder")) {
+            eprintln!("app.log: {line}");
+        }
+        eprintln!("record_start failed after {} ms", start.elapsed().as_millis());
+    }
+    assert_eq!(started.unwrap(), "record-start");
+    eprintln!("record_start: {} ms", start.elapsed().as_millis());
+    assert!(win::film::on());
+    assert_eq!(b.input.device().and_then(|d| d.recording), Some(true));
+    assert_eq!(b.input.window("record_start", "").unwrap(), "record-already");
+    assert_eq!(
+        b.input.device().and_then(|d| d.recording),
+        Some(true),
+        "a second start leaves it running"
+    );
+    std::thread::sleep(Duration::from_secs(2));
+    let start = Instant::now();
+    assert_eq!(b.input.window("record_stop", "").unwrap(), "record-stop");
+    eprintln!("record_stop: {} ms", start.elapsed().as_millis());
+    assert!(!win::film::on());
+    assert_eq!(b.input.device().and_then(|d| d.recording), Some(false));
+    let video = win::record::last().unwrap();
+    let data = std::fs::read(&video).unwrap();
+    eprintln!("{} bytes in {}", data.len(), video.display());
+    assert!(video.file_name().unwrap().to_string_lossy().starts_with("Windolive "));
+    assert!(data.len() > 1000 && &data[4..8] == b"ftyp", "an MP4");
+    std::fs::remove_file(&video).unwrap();
+    let e = b.input.window("record_stop", "").unwrap_err();
+    assert!(e.starts_with("recording_none"), "{e}");
+}
+
+/// Asked for twice, Bluetooth stays on. The CI machine has none, and says so.
+#[test]
+fn bluetooth_is_switched_or_said_to_be_missing() {
+    if !enabled() {
+        return;
+    }
+    win::init().unwrap();
+    let mut b = win::backends(None, false).unwrap();
+    let start = Instant::now();
+    let first = b.input.window("bluetooth_on", "");
+    eprintln!("bluetooth_on: {first:?}, {} ms", start.elapsed().as_millis());
+    match first {
+        Ok(_) => assert_eq!(b.input.window("bluetooth_on", "").unwrap(), "bluetooth-was-so"),
+        Err(e) => assert!(e.starts_with("radio"), "{e}"),
+    }
+}
+
+/// A lesson names the app in front as `open` takes it.
+#[test]
+fn a_lesson_knows_the_app_in_front() {
+    if !enabled() {
+        return;
+    }
+    win::init().unwrap();
+    let mut b = win::backends(None, false).unwrap();
+    b.input.open("Notepad").unwrap();
+    let start = Instant::now();
+    while win::teach::app_in_front() != "Notepad" && start.elapsed() < Duration::from_secs(15) {
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert_eq!(win::teach::app_in_front(), "Notepad");
+    b.input.open(&win::teach::app_in_front()).unwrap();
+    let _ = b.input.window("close", "Notepad");
+}
+
+/// The Recycle Bin is empty afterwards, and an empty one is no error.
+#[test]
+fn the_recycle_bin_is_emptied() {
+    if !enabled() {
+        return;
+    }
+    win::init().unwrap();
+    let mut b = win::backends(None, false).unwrap();
+    let file = std::env::temp_dir().join(format!("windolive-bin-{}.txt", std::process::id()));
+    std::fs::write(&file, "x").unwrap();
+    let to_bin = format!(
+        "Add-Type -AssemblyName Microsoft.VisualBasic; \
+         [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile('{}', 'OnlyErrorDialogs', 'SendToRecycleBin')",
+        file.display()
+    );
+    let ran = Command::new("powershell")
+        .args(["-NoProfile", "-Command", &to_bin])
+        .status()
+        .unwrap();
+    assert!(ran.success() && !file.exists());
+    eprintln!("in the Recycle Bin: {:?}", win::files::in_bin());
+    b.input.window("empty_bin", "").unwrap();
+    assert_eq!(win::files::in_bin(), Some(0));
+    assert_eq!(b.input.window("empty_bin", "").unwrap(), "bin-was-empty");
+}
+
+/// A video that is being written counts as a recording; a finished one does
+/// not. (Game Bar itself is not on the test machine.)
+#[test]
+fn a_recording_under_way_is_seen() {
+    if !enabled() {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("windolive-record-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    assert!(!win::record::writing_in(&dir));
+    let video = std::fs::File::create(dir.join("a.mp4")).unwrap();
+    assert!(win::record::writing_in(&dir));
+    drop(video);
+    assert!(!win::record::writing_in(&dir));
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The pointer goes to where the change happens and clicks nothing; a click
@@ -888,6 +1602,41 @@ fn installed_apps_are_listed_without_shells() {
     }
 }
 
+/// A link that stayed registered after its app was removed is not taken for
+/// the app (Windows answers it with error 31), and a Store app starts by its
+/// id alone.
+#[test]
+fn a_leftover_link_is_no_app_and_a_store_app_starts_by_its_id() {
+    if !enabled() {
+        return;
+    }
+    win::init().unwrap();
+    let key = r"HKCU\Software\Classes\windolive-gone";
+    let reg = |args: &[&str]| {
+        let ok = std::process::Command::new("reg").args(args).status().unwrap().success();
+        assert!(ok, "reg {args:?}");
+    };
+    reg(&["add", key, "/v", "URL Protocol", "/d", "", "/f"]);
+    let gone = win::launch::answers("windolive-gone");
+    reg(&["delete", key, "/f"]);
+    assert!(!gone, "nothing answers a leftover link");
+    assert!(win::launch::answers("ms-settings"), "Settings, a packaged app, answers");
+    assert!(!win::launch::answers("windolive-never-there"));
+
+    let (apps, _) = win::launch::apps(true);
+    let prefix = windolive_windows::launch::APPS_FOLDER;
+    let id = apps
+        .iter()
+        .filter_map(|(_, t)| t.to_string().strip_prefix(prefix).map(str::to_string))
+        .find(|id| id.starts_with("windows.immersivecontrolpanel") && id.contains('!'))
+        .expect("Settings is in the list of apps");
+    win::launch::store_open(&id, "").expect("the Store's way opens it");
+    let mut b = win::backends(None, false).unwrap();
+    let _ = b.input.window("close", "Settings");
+    let e = win::launch::store_open("Nobody.Here_1234567890abc!App", "").unwrap_err();
+    assert!(e.starts_with("open: Windows could not open it (code 0x"), "{e}");
+}
+
 /// Windows can take the low-level hooks off without a word. Input they miss
 /// is noticed, reported as the user's, and the hooks come back.
 #[test]
@@ -1045,4 +1794,920 @@ fn the_password_field_is_painted_over_in_frames() {
     assert_eq!(found.rects.len(), 1, "only the password field: {found:?}");
     let [_, _, w, h] = found.rects[0];
     assert!(w > 0.0 && h > 0.0, "{found:?}");
+}
+
+/// The icons on the desktop go and come back, asked twice or once.
+#[test]
+fn the_desktop_icons_are_hidden_and_shown() {
+    if !enabled() {
+        return;
+    }
+    win::init().unwrap();
+    let mut b = win::backends(None, false).unwrap();
+    // What the user sees: the list that draws the icons.
+    let drawn = || {
+        use windows::Win32::UI::WindowsAndMessaging::{FindWindowExW, IsWindowVisible};
+        use windows::core::w;
+        // SAFETY: plain searches among the desktop's own windows.
+        unsafe {
+            let mut host = None;
+            for top in [w!("Progman"), w!("WorkerW")] {
+                let mut h = None;
+                while let Ok(next) = FindWindowExW(None, h, top, None) {
+                    if let Ok(view) = FindWindowExW(Some(next), None, w!("SHELLDLL_DefView"), None) {
+                        host = Some(view);
+                    }
+                    h = Some(next);
+                }
+            }
+            let list = FindWindowExW(Some(host.expect("the desktop")), None, w!("SysListView32"), None).unwrap();
+            IsWindowVisible(list).as_bool()
+        }
+    };
+    let was = drawn();
+    for (action, icons) in [
+        ("hide_icons", false),
+        ("hide_icons", false),
+        ("show_icons", true),
+        ("show_icons", true),
+    ] {
+        assert_eq!(b.input.window(action, "").unwrap(), "desktop-icons");
+        let until = Instant::now() + Duration::from_secs(2);
+        while drawn() != icons {
+            assert!(
+                Instant::now() < until,
+                "{action}: the icons on the screen did not follow"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    if !was {
+        b.input.window("hide_icons", "").unwrap();
+    }
+}
+
+/// "Save it on the desktop as X": one line, the file is on the disk, and a
+/// second time never replaces it.
+#[test]
+fn a_document_is_saved_by_name() {
+    if !enabled() {
+        return;
+    }
+    win::init().unwrap();
+    // As in the app, which never sends a key without its input hooks: a
+    // second press of the shortcut inside one command is refused without
+    // them ("the input hooks are lost"), which is what this test met once.
+    let _monitor = win::monitor::Monitor::start().unwrap();
+    let mut b = win::backends(None, false).unwrap();
+    let name = format!("قصيدة {}", std::process::id());
+    let desktop = PathBuf::from(std::env::var("USERPROFILE").unwrap()).join("Desktop");
+    let file = desktop.join(format!("{name}.txt"));
+    let mut app = Command::new("notepad.exe").spawn().unwrap();
+    let until = Instant::now() + Duration::from_secs(20);
+    while b.input.window("front", "Notepad").is_err() {
+        assert!(
+            Instant::now() < until,
+            "Notepad did not open: {:?}",
+            win::window::list()
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    // Notepad's window is listed before it takes keys on a machine that
+    // starts it for the first time: the person saves a document they have
+    // been writing in, not one that is still loading.
+    std::thread::sleep(Duration::from_secs(3));
+    let line = format!("Desktop/{name}");
+    let since = Instant::now();
+    let saved = b.input.window("save_as", &line);
+    eprintln!(
+        "window save_as: {saved:?} in {} ms; front {:?}",
+        since.elapsed().as_millis(),
+        win::window::list().first()
+    );
+    let there = file.exists();
+    let again = b.input.window("save_as", &line);
+    // A folder with that very name beside it: the file goes next to it, with
+    // its ending (0.9.18: Windows opened the folder and saved nothing).
+    let twin = format!("مجلد {}", std::process::id());
+    std::fs::create_dir_all(desktop.join(&twin)).unwrap();
+    let beside = b.input.window("save_as", &format!("Desktop/{twin}"));
+    let twin_file = desktop.join(format!("{twin}.txt"));
+    let twin_there = twin_file.is_file();
+    let _ = std::fs::remove_file(&twin_file);
+    let _ = std::fs::remove_dir_all(desktop.join(&twin));
+    let _ = b.input.window("close", "Notepad");
+    let _ = app.kill();
+    let _ = app.wait();
+    let _ = std::fs::remove_file(&file);
+    assert_eq!(saved.unwrap(), "save-as", "{:?}", win::window::list());
+    assert!(there);
+    assert!(again.unwrap_err().starts_with("save_exists"));
+    assert_eq!(beside.unwrap(), "save-as");
+    assert!(twin_there);
+}
+
+/// 0.9.16 on a real PC, seen in a screen recording: a note with a line of
+/// text in it was saved "into a folder under a name". The Save as window
+/// showed the whole path in its name field and closed, and the note was on
+/// the Desktop under the name Notepad suggests (its first line), not in the
+/// folder. The test above saves an empty note, which has no suggested name.
+/// (The runners have the older Notepad; see the first save below.)
+#[test]
+fn a_written_note_is_saved_into_a_folder_under_the_name_asked() {
+    if !enabled() {
+        return;
+    }
+    use windolive_client_core::plan::PlannedEvent;
+
+    win::init().unwrap();
+    let _monitor = win::monitor::Monitor::start().unwrap();
+    let mut b = win::backends(None, false).unwrap();
+    let id = std::process::id();
+    let first = format!("سطر {id}");
+    let folder = format!("رحلة {id}");
+    let name = format!("الأسعار {id}");
+    let desktop = PathBuf::from(std::env::var("USERPROFILE").unwrap()).join("Desktop");
+    let dir = desktop.join(&folder);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut app = Command::new("notepad.exe").spawn().unwrap();
+    let until = Instant::now() + Duration::from_secs(20);
+    while b.input.window("front", "Notepad").is_err() {
+        assert!(
+            Instant::now() < until,
+            "Notepad did not open: {:?}",
+            win::window::list()
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    std::thread::sleep(Duration::from_secs(3)); // listed before it takes keys
+    let _ = b
+        .input
+        .post(&[PlannedEvent::Unicode { text: first.clone() }], Mode::Drive, None);
+    std::thread::sleep(Duration::from_secs(1));
+    // The Notepad of Windows 11 opens its Save as window with a name of its
+    // own in the field (the note's first line). The Notepad here does that
+    // only for a note that has a file already, so the note is saved once
+    // first: the second Save as then opens with that file's name filled in.
+    let once = b.input.window("save_as", &format!("Desktop/{first}"));
+    std::thread::sleep(Duration::from_secs(1));
+    let saved = b.input.window("save_as", &format!("Desktop/{folder}/{name}"));
+    std::thread::sleep(Duration::from_secs(1));
+    let named = |d: &std::path::Path, stem: &str| -> Vec<String> {
+        std::fs::read_dir(d)
+            .map(|all| {
+                all.flatten()
+                    .map(|f| f.file_name().to_string_lossy().into_owned())
+                    .filter(|f| f.starts_with(stem))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let inside = named(&dir, &name);
+    let strays = named(&desktop, &first);
+    eprintln!(
+        "window save_as: {saved:?}; in the folder {inside:?}; on the Desktop {strays:?}; windows {:?}",
+        win::window::list()
+    );
+    let _ = b.input.window("close", "Notepad");
+    let _ = app.kill();
+    let _ = app.wait();
+    for f in &strays {
+        let _ = std::fs::remove_file(desktop.join(f));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(once.unwrap(), "save-as");
+    assert_eq!(strays.len(), 1, "the first save, and nothing else: {strays:?}");
+    assert_eq!(saved.unwrap(), "save-as");
+    assert_eq!(inside.len(), 1, "{inside:?}");
+}
+
+/// 0.9.13 on a real PC: an Arabic sentence came out of Notepad with letters
+/// repeated and others missing, and was reported as written. The text is
+/// typed as the client types it and read back from the box that has the
+/// keyboard, which is how "written" is now known; a copy is known by the
+/// clipboard.
+#[test]
+fn arabic_typed_into_notepad_is_read_back_as_it_was_typed() {
+    if !enabled() {
+        return;
+    }
+    use windolive_client_core::backend::typed_state;
+    use windolive_client_core::plan::PlannedEvent;
+
+    win::init().unwrap();
+    // The hooks run as in the app: a line that takes longer than a second
+    // to type is stopped when nothing watches for the user's own keys.
+    let _monitor = win::monitor::Monitor::start().unwrap();
+    let mut b = win::backends(None, false).unwrap();
+    let mut app = Command::new("notepad.exe").spawn().unwrap();
+    let until = Instant::now() + Duration::from_secs(20);
+    while b.input.window("front", "Notepad").is_err() {
+        assert!(
+            Instant::now() < until,
+            "Notepad did not open: {:?}",
+            win::window::list()
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    std::thread::sleep(Duration::from_secs(3)); // listed before it takes keys
+    let text = format!(
+        "جملة جميلة في مستند جديد، رقم {} وكلمات مثل: مرحباً بالعالم!",
+        std::process::id()
+    );
+    // 0.9.17: the text goes over in one paste. What the person had copied
+    // is on the clipboard again afterwards.
+    let had = format!("copied before, {}", std::process::id());
+    assert!(win::paste::put(&had), "the clipboard could not be set");
+    let before = b.input.focused_text();
+    let typed = b
+        .input
+        .post(&[PlannedEvent::Unicode { text: text.clone() }], Mode::Drive, None);
+    let holds = win::paste::keep().and_then(|kept| kept.text());
+    let mut after = None;
+    let mut state = "unread";
+    let until = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < until {
+        after = b.input.focused_text();
+        state = typed_state(before.as_deref(), after.as_deref(), &text);
+        if state == "seen" {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    // A copy of all of it changes the clipboard's count; the count is what
+    // "copied" is said from.
+    let key = |k: &str, down: bool| {
+        if down {
+            PlannedEvent::KeyDown { key: k.into() }
+        } else {
+            PlannedEvent::KeyUp { key: k.into() }
+        }
+    };
+    let combo = |k: &str| {
+        vec![
+            key("control", true),
+            key(k, true),
+            key(k, false),
+            key("control", false),
+            PlannedEvent::Sleep { ms: 300 },
+        ]
+    };
+    let _ = b.input.post(&combo("a"), Mode::Drive, None);
+    let count = b.input.clipboard_count();
+    let _ = b.input.post(&combo("c"), Mode::Drive, None);
+    let copied = b.input.clipboard_count();
+    // Nothing is left behind for the Notepad of another test to restore.
+    let _ = b.input.post(
+        &[
+            key("delete", true),
+            key("delete", false),
+            PlannedEvent::Sleep { ms: 300 },
+        ],
+        Mode::Drive,
+        None,
+    );
+    let _ = b.input.window("close", "Notepad");
+    let _ = app.kill();
+    let _ = app.wait();
+    eprintln!(
+        "typed: {typed:?}; before {:?}; after {} chars; state {state}; clipboard {count:?} -> {copied:?}",
+        before.as_deref().map(str::len),
+        after.as_deref().map_or(0, |t| t.chars().count())
+    );
+    assert_eq!(typed.unwrap(), "paste");
+    assert_eq!(state, "seen", "typed {text:?}, read {after:?}");
+    assert_eq!(
+        after.as_deref().map(str::trim_end),
+        Some(text.as_str()),
+        "letter for letter"
+    );
+    assert_eq!(holds.as_deref(), Some(had.as_str()), "the clipboard holds what it held");
+    assert!(
+        count.is_some() && copied.is_some() && count != copied,
+        "{count:?} -> {copied:?}"
+    );
+}
+
+/// "The second window" is the one behind the one in front, also while Task
+/// View is open; and what Task View is, for the log.
+#[test]
+fn a_window_is_picked_by_its_place() {
+    if !enabled() {
+        return;
+    }
+    use windolive_client_core::plan::PlannedEvent;
+    win::init().unwrap();
+    let mut b = win::backends(None, false).unwrap();
+    for f in ["Downloads", "Documents"] {
+        b.input.open(f).unwrap();
+        std::thread::sleep(Duration::from_secs(2));
+    }
+    let titles = || {
+        win::window::list()
+            .into_iter()
+            .map(|(h, w)| (h, w.title))
+            .collect::<Vec<_>>()
+    };
+    let before = titles();
+    eprintln!("windows: {before:?}");
+    assert_eq!(b.input.window("front", "#2").unwrap(), "window-front");
+    assert_eq!(win::window::front(), before[1].0, "{:?}", titles());
+    assert!(
+        b.input
+            .window("front", "#90")
+            .unwrap_err()
+            .starts_with("window_not_found")
+    );
+
+    let before = titles();
+    let key = |down: bool, key: &str| match down {
+        true => PlannedEvent::KeyDown { key: key.into() },
+        false => PlannedEvent::KeyUp { key: key.into() },
+    };
+    let task_view = [key(true, "cmd"), key(true, "tab"), key(false, "tab"), key(false, "cmd")];
+    b.input.post(&task_view, Mode::Drive, None).unwrap();
+    std::thread::sleep(Duration::from_secs(2));
+    let front = win::window::front();
+    let class = win::probe::class_name(win::probe::hwnd(front));
+    eprintln!("task view: class {class:?}, list {:?}", titles());
+    b.input.window("front", "#2").unwrap();
+    assert_eq!(win::window::front(), before[1].0, "{:?}", titles());
+    for f in ["Downloads", "Documents"] {
+        let _ = b.input.window("close", f);
+    }
+}
+
+/// Why no Edge window came: every window its processes have, and the screen.
+fn edge_evidence() {
+    for w in win::probe::raw_windows() {
+        let exe = win::probe::image_path(w.pid).unwrap_or_default();
+        if exe.to_ascii_lowercase().ends_with("msedge.exe") {
+            eprintln!("{w:?} title {:?}", win::probe::title(w.hwnd));
+        }
+    }
+    let screen = "Add-Type -A System.Windows.Forms,System.Drawing; \
+        $s=[Windows.Forms.Screen]::PrimaryScreen.Bounds; \
+        $b=New-Object Drawing.Bitmap $s.Width,$s.Height; \
+        [Drawing.Graphics]::FromImage($b).CopyFromScreen(0,0,0,0,$b.Size); \
+        $m=New-Object IO.MemoryStream; $b.Save($m,[Drawing.Imaging.ImageFormat]::Jpeg); \
+        '=== JPG edge'; [Convert]::ToBase64String($m.ToArray())";
+    let out = Command::new("powershell")
+        .args(["-NoProfile", "-Command", screen])
+        .output();
+    eprintln!(
+        "{}",
+        out.map_or_else(|e| e.to_string(), |o| String::from_utf8_lossy(&o.stdout).to_string())
+    );
+}
+
+/// "Search for X in Edge": Edge itself opens on the results, whatever the
+/// default browser is.
+#[test]
+fn a_search_opens_in_the_browser_that_was_named() {
+    if !enabled() {
+        return;
+    }
+    win::init().unwrap();
+    let mut b = win::backends(None, false).unwrap();
+    let edge = || {
+        win::window::list()
+            .into_iter()
+            .filter(|(_, w)| w.exe.eq_ignore_ascii_case("msedge.exe"))
+            .collect::<Vec<_>>()
+    };
+    let before = edge().len();
+    let since = Instant::now();
+    let via = b.input.open("Edge search الطقس في الرياض");
+    eprintln!("Edge search: {via:?} in {} ms", since.elapsed().as_millis());
+    via.unwrap();
+    // A cold Edge on the test machine has taken over 30 seconds to show itself.
+    let until = Instant::now() + Duration::from_secs(120);
+    while edge().len() == before {
+        if Instant::now() > until {
+            edge_evidence();
+            panic!("Edge did not open: {:?}", win::window::list());
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    eprintln!("Edge was there after {} ms", since.elapsed().as_millis());
+    std::thread::sleep(Duration::from_secs(3));
+    eprintln!("edge windows: {:?}", edge());
+    assert!(b.input.open("Edge link file:///C:/Windows").is_err());
+    let _ = b.input.window("close", "Edge");
+}
+
+/// The buttons of the teach bar on a real recording: the last step goes, and
+/// nothing done during a pause is in the lesson.
+#[test]
+fn a_lesson_forgets_the_last_step_and_sees_nothing_while_paused() {
+    if !enabled() {
+        return;
+    }
+    use std::sync::{Arc, Mutex};
+    use windolive_client_core::lines::Button;
+    use windolive_client_core::plan::PlannedEvent;
+    use windolive_windows::teach::steps;
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{FindWindowExW, FindWindowW, GetWindowRect};
+    use windows::core::w;
+
+    win::init().unwrap();
+    let _fx = fixture();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let target = loop {
+        match win::find_target("windolive-fixture") {
+            Ok(t) => break t,
+            Err(e) if Instant::now() > deadline => panic!("{e}"),
+            Err(_) => std::thread::sleep(Duration::from_millis(100)),
+        }
+    };
+    // Where the name field is on screen.
+    let mut r = RECT::default();
+    // SAFETY: reads windows of the fixture this test started.
+    unsafe {
+        let main = FindWindowW(w!("WindoliveFixture"), None).expect("the fixture window");
+        let edit = FindWindowExW(Some(main), None, w!("EDIT"), None).expect("the name field");
+        GetWindowRect(edit, &mut r).unwrap();
+    }
+    let press = |vk: u16| {
+        let key = |flags| INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VIRTUAL_KEY(vk),
+                    dwFlags: flags,
+                    ..Default::default()
+                },
+            },
+        };
+        let inputs = [key(KEYBD_EVENT_FLAGS(0)), key(KEYEVENTF_KEYUP)];
+        // SAFETY: two initialized keyboard records.
+        unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
+        std::thread::sleep(Duration::from_millis(40));
+    };
+
+    win::teach::watch_injected(true);
+    let told: Arc<Mutex<Vec<win::teach::Watch>>> = Arc::default();
+    let tell = told.clone();
+    let watcher = std::thread::spawn(move || win::teach::record(|w| tell.lock().unwrap().push(w.clone())));
+    let now = || told.lock().unwrap().last().cloned().unwrap_or_default();
+    let until = |what: &str, ok: &dyn Fn(&win::teach::Watch) -> bool| {
+        let end = Instant::now() + Duration::from_secs(10);
+        while !ok(&now()) {
+            assert!(Instant::now() < end, "{what}: {:?}", told.lock().unwrap());
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    // The hooks are in place a moment after `record` begins.
+    std::thread::sleep(Duration::from_millis(1500));
+    let mut b = win::backends(Some(target), false).unwrap();
+    let click = [
+        PlannedEvent::MouseMove {
+            x: f64::from(r.left + r.right) / 2.0,
+            y: f64::from(r.top + r.bottom) / 2.0,
+        },
+        PlannedEvent::MouseDown { button: Button::Left },
+        PlannedEvent::MouseUp { button: Button::Left },
+    ];
+    b.input.post(&click, Mode::Drive, Some(target)).unwrap();
+    let typed = |t: &'static str| move |w: &win::teach::Watch| w.last.as_deref() == Some(t);
+    until("the click", &|w| {
+        w.last.as_deref().is_some_and(|l| l.starts_with("click "))
+    });
+    for vk in [0x41, 0x42] {
+        press(vk); // a, b
+    }
+    until("typing", &typed("type \"ab\""));
+    let before = now().steps;
+    win::teach::undo();
+    until("the last step is gone", &|w| w.steps == before - 1);
+
+    win::teach::pause();
+    until("the pause", &|w| w.paused);
+    for vk in [0x58, 0x59] {
+        press(vk); // x, y: not watched
+    }
+    win::teach::pause();
+    until("going on", &|w| !w.paused);
+    for vk in [0x43, 0x44] {
+        press(vk); // c, d
+    }
+    until("typing again", &typed("type \"cd\""));
+    press(0x1B);
+    press(0x1B);
+    let events = watcher.join().unwrap().unwrap();
+    win::teach::watch_injected(false);
+    let all = steps(&events);
+    assert!(all.iter().any(|s| s.starts_with("click ")), "{all:?}");
+    assert_eq!(all.last().map(String::as_str), Some("type \"cd\""), "{all:?}");
+    let typed: Vec<&String> = all.iter().filter(|s| s.starts_with("type ")).collect();
+    assert_eq!(
+        typed.len(),
+        1,
+        "what was undone or done in the pause is not in it: {all:?}"
+    );
+}
+
+/// "دروسي": the page opens with a card for each lesson, and its buttons do
+/// what they say. Nothing here writes: the files are the brain's.
+#[test]
+fn my_lessons_page_changes_steps_with_its_buttons() {
+    if !enabled() {
+        return;
+    }
+    use win::lessons as page;
+    use win::shots::pump;
+    use windolive_windows::lessons::{Lesson, What};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+
+    win::init().unwrap();
+    // SAFETY: plain query.
+    let module = unsafe { GetModuleHandleW(None) }.unwrap();
+    page::create(module.into()).unwrap();
+    let steps = ["open \"Notepad\"", "type \"hello\"", "press return"];
+    // Enough of them that the page scrolls.
+    let mut all = vec![Lesson {
+        name: "weekly report".into(),
+        what: What::Shown(steps.map(String::from).to_vec()),
+    }];
+    all.extend((0..12).map(|i| Lesson {
+        name: format!("phrase {i}"),
+        what: What::Said("open Downloads".into()),
+    }));
+    page::open(all);
+    pump(300);
+    assert!(page::window().is_some(), "the page did not open");
+    assert!(page::press("rename", 11), "the last card has its buttons");
+    pump(200);
+    assert!(page::press("drop", 0), "a name is written in place");
+    pump(200);
+
+    assert!(page::press("edit", 0));
+    pump(200);
+    assert_eq!(page::draft().unwrap(), steps);
+    assert!(!page::press("save", 0), "nothing to save yet");
+    assert!(!page::press("up", 0), "the first step cannot go up");
+    assert!(!page::press("change", 2), "a key has no words to change");
+    assert!(page::press("change", 1));
+    pump(200);
+    page::write("good morning");
+    assert!(page::press("keep", 0));
+    pump(200);
+    assert!(page::press("down", 0));
+    pump(200);
+    assert!(page::press("remove", 2));
+    pump(200);
+    assert_eq!(page::draft().unwrap(), ["type \"good morning\"", "open \"Notepad\""]);
+    assert!(page::press("remove", 0));
+    pump(200);
+    assert!(!page::press("remove", 0), "a lesson keeps one step");
+    assert!(page::press("back", 0));
+    pump(200);
+    assert!(page::draft().is_none());
+    page::close();
+    pump(100);
+    assert!(page::window().is_none());
+}
+
+/// Acceptance 1, on a real desktop: a program is opened by its name, by the
+/// client alone. No brain and no model are part of this process.
+#[test]
+fn acceptance_a_program_really_opens_by_its_name() {
+    if !enabled() {
+        return;
+    }
+    win::init().unwrap();
+    let mut b = win::backends(None, false).unwrap();
+    let chrome = || {
+        win::window::list()
+            .into_iter()
+            .filter(|(_, w)| w.exe.eq_ignore_ascii_case("chrome.exe"))
+            .count()
+    };
+    let before = chrome();
+    let since = Instant::now();
+    let via = b.input.open("Chrome");
+    eprintln!("open Chrome: {via:?} in {} ms", since.elapsed().as_millis());
+    via.unwrap();
+    let until = Instant::now() + Duration::from_secs(120);
+    while chrome() == before {
+        assert!(Instant::now() < until, "Chrome did not open: {:?}", win::window::list());
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    eprintln!("Chrome's window was there after {} ms", since.elapsed().as_millis());
+    // Leave the desktop as it was found: the tests after this one need their
+    // own window in front. A first run of Chrome can open a second window
+    // after the first is closed, so on a machine that had no Chrome open the
+    // processes this test started are always ended.
+    let closed = b.input.window("close", "Chrome");
+    let until = Instant::now() + Duration::from_secs(10);
+    while chrome() > before && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    eprintln!(
+        "close Chrome: {closed:?}, {} of its windows left",
+        chrome() - before.min(chrome())
+    );
+    if before == 0 {
+        let _ = std::process::Command::new("taskkill")
+            .args(["/F", "/T", "/IM", "chrome.exe"])
+            .output();
+        let until = Instant::now() + Duration::from_secs(10);
+        while chrome() > 0 && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(300));
+        }
+    }
+    assert_eq!(chrome(), before, "Chrome was left open: {:?}", win::window::list());
+}
+
+/// Acceptance 2, on a real desktop: "make a folder named Projects" leaves a
+/// folder of that name on the disk, and a second one is refused, not faked.
+#[test]
+fn acceptance_a_folder_named_projects_is_really_there() {
+    if !enabled() {
+        return;
+    }
+    win::init().unwrap();
+    let mut b = win::backends(None, false).unwrap();
+    let path = std::path::PathBuf::from(std::env::var("USERPROFILE").unwrap())
+        .join("Downloads")
+        .join("Projects");
+    assert!(!path.exists(), "the test machine already has {path:?}");
+    assert_eq!(b.input.open("Downloads new folder Projects").unwrap(), "new-folder");
+    assert!(path.is_dir(), "{path:?}");
+    assert!(
+        b.input
+            .open("Downloads new folder Projects")
+            .unwrap_err()
+            .starts_with("folder_exists")
+    );
+    std::fs::remove_dir(&path).unwrap();
+}
+
+/// "اخفي شاشة ابدأ": Start is closed when it is open, and nothing at all is
+/// pressed when it is not (Esc in another window would cancel something).
+#[test]
+fn the_start_menu_is_closed_and_nothing_else_is_touched() {
+    if !enabled() {
+        return;
+    }
+    use windolive_client_core::plan::PlannedEvent;
+    use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, IsWindow};
+    use windows::core::w;
+
+    win::init().unwrap();
+    let _fx = fixture();
+    let mut b = win::backends(None, false).unwrap();
+    // SAFETY: finds the fixture's own top-level window.
+    let main = unsafe { FindWindowW(w!("WindoliveFixture"), None) }.expect("the fixture window");
+    assert!(!win::window::start_open());
+    assert_eq!(b.input.window("close", "Start").unwrap(), "start-closed");
+    assert!(
+        unsafe { IsWindow(Some(main)) }.as_bool(),
+        "the window in front was left alone"
+    );
+
+    let win_key = [
+        PlannedEvent::KeyDown { key: "cmd".into() },
+        PlannedEvent::KeyUp { key: "cmd".into() },
+    ];
+    b.input.post(&win_key, Mode::Drive, None).unwrap();
+    let until = Instant::now() + Duration::from_secs(4);
+    while !win::window::start_open() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    if !win::window::start_open() {
+        // A runner without a shell that shows Start: the closed case above is what could be checked.
+        eprintln!("Start did not open on this machine");
+        return;
+    }
+    assert_eq!(b.input.window("minimize", "Start").unwrap(), "start-close");
+    assert!(!win::window::start_open());
+    assert!(unsafe { IsWindow(Some(main)) }.as_bool());
+}
+
+/// A copy of the extension with the public key of id.pub.pem in its
+/// manifest, as the installer ships it: that key gives it the id the bridge
+/// lets in, whatever folder it is loaded from.
+fn keyed_extension(source: &std::path::Path, into: &std::path::Path) -> PathBuf {
+    let dir = into.join("extension");
+    std::fs::create_dir_all(&dir).unwrap();
+    for f in ["background.js", "page.js"] {
+        std::fs::copy(source.join(f), dir.join(f)).unwrap();
+    }
+    let key: String = std::fs::read_to_string(source.join("id.pub.pem"))
+        .unwrap()
+        .lines()
+        .filter(|l| !l.starts_with("-----"))
+        .map(str::trim)
+        .collect();
+    let marker = "\"manifest_version\": 3,";
+    let manifest = std::fs::read_to_string(source.join("manifest.json")).unwrap();
+    assert!(manifest.contains(marker));
+    std::fs::write(
+        dir.join("manifest.json"),
+        manifest.replacen(marker, &format!("{marker}\n  \"key\": \"{key}\","), 1),
+    )
+    .unwrap();
+    dir
+}
+
+/// Takes the test's native messaging entries out of the registry again.
+struct BridgeKeys(Vec<String>);
+impl Drop for BridgeKeys {
+    fn drop(&mut self) {
+        for k in &self.0 {
+            let _ = Command::new("reg").args(["delete", k, "/f"]).output();
+        }
+    }
+}
+
+/// The whole path of the browser extension on a real Windows desktop: a
+/// Chrome for Testing with the extension loaded, the bridge it starts, the
+/// app's page server, UI Automation's tree with the page put in, and a field
+/// filled and a button pressed inside the page. (Chrome and Edge themselves
+/// no longer load an extension from a folder by a switch, so the test uses
+/// the build Google publishes for tests: the same browser otherwise.)
+#[test]
+fn a_page_is_read_and_filled_from_inside_the_browser() {
+    if !enabled() {
+        return;
+    }
+    let Some(chrome) = std::env::var_os("WINDOLIVE_CHROME_FOR_TESTING") else {
+        eprintln!("skipped: set WINDOLIVE_CHROME_FOR_TESTING to a Chrome for Testing chrome.exe");
+        return;
+    };
+    win::init().unwrap();
+    let root = repo();
+    let bridge = root.join("clients/target/debug/windolive-page-bridge.exe");
+    assert!(
+        bridge.exists(),
+        "build the bridge first: cargo build -p windolive-page-bridge"
+    );
+    let dir = std::env::temp_dir().join(format!("windolive-ext-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let host = dir.join("com.windolive.page.json");
+    std::fs::write(
+        &host,
+        serde_json::json!({
+            "name": "com.windolive.page",
+            "description": "Windolive (test)",
+            "path": bridge,
+            "type": "stdio",
+            "allowed_origins": ["chrome-extension://haafabecnnkbecdkjgloddhlodjhjadi/"],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    // Where a Chromium, a Chrome for Testing and a Chrome look for it.
+    let keys = BridgeKeys(
+        ["Chromium", r"Google\Chrome for Testing", r"Google\Chrome"]
+            .iter()
+            .map(|b| format!(r"HKCU\Software\{b}\NativeMessagingHosts\com.windolive.page"))
+            .collect(),
+    );
+    for k in &keys.0 {
+        let out = Command::new("reg")
+            .args(["add", k, "/ve", "/t", "REG_SZ", "/d"])
+            .arg(&host)
+            .arg("/f")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{k}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+    // The app's side listens before the browser starts.
+    win::listen_for_pages();
+    let extension = keyed_extension(&root.join("clients/chrome-extension"), &dir);
+    let page = root.join("clients/chrome-extension/test/fixture.html");
+    let _browser = Proc(
+        Command::new(&chrome)
+            .arg(format!("--user-data-dir={}", dir.join("profile").display()))
+            .arg(format!("--load-extension={}", extension.display()))
+            .arg(format!("--disable-extensions-except={}", extension.display()))
+            .args([
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--window-size=1100,800",
+                "--window-position=40,40",
+            ])
+            .arg(format!("file:///{}", page.display().to_string().replace('\\', "/")))
+            .stdin(Stdio::null())
+            .spawn()
+            .expect("Chrome for Testing"),
+    );
+    let until = Instant::now() + Duration::from_secs(90);
+    let target = loop {
+        match win::find_target("chrome") {
+            Ok(t) => break t,
+            Err(e) if Instant::now() > until => panic!("the browser did not show a window: {e}"),
+            Err(_) => std::thread::sleep(Duration::from_millis(300)),
+        }
+    };
+    let mut b = win::backends(Some(target), false).unwrap();
+    let (region, frame) = ([0.0, 0.0, 4000.0, 3000.0], [4000u32, 3000u32]);
+    // Only the page says what a field's placeholder is: UI Automation's
+    // nodes carry none. So a placeholder in the table is the page's word.
+    let until = Instant::now() + Duration::from_secs(120);
+    let table = loop {
+        let tree = b.ax.tree(target, region, frame).unwrap();
+        let (table, _) = privacy::element_table(&tree, target, frame);
+        if table.iter().any(|e| e.placeholder.as_deref() == Some("مدينة المغادرة")) {
+            break table;
+        }
+        if Instant::now() > until {
+            panic!(
+                "the page never came through the extension; UI Automation read: {:?}",
+                table
+                    .iter()
+                    .map(|e| (&e.role, &e.title, &e.label, e.x, e.y, e.w, e.h))
+                    .collect::<Vec<_>>()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    };
+    let named = |t: &[AxElement], role: &str, name: &str| -> AxElement {
+        t.iter()
+            .find(|e| e.role == role && (e.title.as_deref() == Some(name) || e.label.as_deref() == Some(name)))
+            .unwrap_or_else(|| {
+                panic!(
+                    "no {role} {name} in {:?}",
+                    t.iter().map(|e| (&e.role, &e.title, &e.label)).collect::<Vec<_>>()
+                )
+            })
+            .clone()
+    };
+    eprintln!(
+        "page controls: {:?}",
+        table
+            .iter()
+            .map(|e| (&e.role, &e.title, &e.label, e.x, e.y))
+            .collect::<Vec<_>>()
+    );
+    // The browser's own controls are still UI Automation's: more than the page is there.
+    assert!(
+        table.iter().any(|e| e.page.is_none() && e.role != "window"),
+        "no browser controls left: {table:?}"
+    );
+    // The password box and what is in it are nowhere.
+    assert!(!format!("{table:?}").contains("hunter2"));
+    assert!(!table.iter().any(|e| e.label.as_deref() == Some("كلمة السر")));
+    assert!(!table.iter().any(|e| e.title.as_deref() == Some("تحت الغطاء")));
+
+    assert_eq!(
+        b.ax.act(
+            target,
+            &named(&table, "field", "من"),
+            &AxAction::Insert("الرياض".into())
+        ),
+        Ok("page-insert")
+    );
+    assert_eq!(
+        b.ax.act(target, &named(&table, "field", "إلى"), &AxAction::Insert("جدة".into())),
+        Ok("page-insert")
+    );
+    assert_eq!(
+        b.ax.act(
+            target,
+            &named(&table, "field", "اسم المسافر"),
+            &AxAction::Insert("سامي".into())
+        ),
+        Ok("page-insert")
+    );
+    assert_eq!(
+        b.ax.act(target, &named(&table, "button", "ابحث"), &AxAction::Press),
+        Ok("page-press")
+    );
+    // The browser's own bar is still acted on by UI Automation, not by the page.
+    let tree = b.ax.tree(target, region, frame).unwrap();
+    let (after, _) = privacy::element_table(&tree, target, frame);
+    assert!(
+        after
+            .iter()
+            .any(|e| e.role == "text" && e.title.as_deref() == Some("بحث: الرياض > جدة")),
+        "the search did not run with what was filled in: {:?}",
+        after
+            .iter()
+            .filter(|e| e.role == "text")
+            .map(|e| &e.title)
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(named(&after, "field", "من").value.as_deref(), Some("الرياض"));
+    // The field that keeps its own state kept the text after losing the focus.
+    assert_eq!(named(&after, "field", "اسم المسافر").value.as_deref(), Some("سامي"));
+    // A control found by a pointer click sits where the page said: the
+    // field's rectangle is inside the browser window's.
+    let from = named(&after, "field", "من");
+    let window = win::window::list()
+        .into_iter()
+        .find(|(_, w)| w.exe.eq_ignore_ascii_case("chrome.exe"));
+    eprintln!("field at {:?}, window {:?}", (from.x, from.y, from.w, from.h), window);
+    assert!(
+        from.w > 20 && from.h > 10 && from.x >= 40 && from.y >= 40 && from.x < 1140 && from.y < 840,
+        "{from:?}"
+    );
+    drop(keys);
+    let _ = std::fs::remove_dir_all(&dir);
 }

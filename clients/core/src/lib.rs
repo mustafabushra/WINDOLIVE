@@ -6,15 +6,18 @@
 //! `windolive-linux` crates add the real capture, accessibility and input
 //! backends behind the traits in [`backend`].
 
+pub mod aside;
 pub mod backend;
 pub mod consent;
 pub mod disclosure;
+pub mod door;
 pub mod fakes;
 pub mod lane;
 pub mod lines;
 pub mod marks;
 pub mod media;
 pub mod owner;
+pub mod page;
 pub mod plan;
 pub mod privacy;
 pub use windolive_protocol as protocol;

@@ -69,6 +69,7 @@ $env:CARGO_TARGET_DIR = "C:\ft"
 |---|---|---|
 | Process identity, window list | `OpenProcess` + `GetProcessTimes` (exited processes refused), `EnumWindows`, `IsWindowVisible`, `IsIconic`, `DWMWA_CLOAKED`, `DWMWA_EXTENDED_FRAME_BOUNDS` | `winlist.rs` |
 | Capture, full screen | Windows.Graphics.Capture monitor item, D3D11 staging readback, WIC JPEG | `frame.rs` (crop, fit the longer edge to 1920) |
+| Recording the screen | Windows.Graphics.Capture monitor item, Media Foundation `IMFSinkWriter` (H.264, 15 pictures a second, no sound) into the Videos folder; Game Bar only where there is no encoder | `win/film.rs`, `win/record.rs`: a recording is said to run, or to have ended, only when it is seen |
 | Capture, Private mode | one capture item per top-level window of the target, composited on black; no window or a failed window capture means no frame; `Frame.owner` is the target | `frame.rs` (composite), `winlist.rs` (paint order) |
 | Accessibility | `IUIAutomation`, `ElementFromHandleBuildCache` on the target's windows, one cache request (control view, subtree) | `uia.rs` (`to_ax`, rect mapping, re-locating an element) |
 | Secure fields | `IsPassword` cached, and an edit whose name, automation id, help text or class reads like a secret (password, PIN, OTP, Arabic words too) counts as one; the value is never in the cache request and is read afterwards for plain fields only, never for a secret field or under one; a secret field is never acted on by element; before a frame is encoded, the secret edits of the app in front (full screen) or of the target (Private mode) are found with one `FindAllBuildCache` (250 ms UIA timeouts) and painted gray | `uia.rs` (`reads_value`, `plan_act`, `looks_secret`), `frame.rs` (`blank`), `win/secrets.rs` |
@@ -218,7 +219,7 @@ and `windolive-windows` both work by name in a new terminal (public #1105).
   release job run `scripts/ci/check_msi.py tables` on the built MSI. It reads
   the MSI's own database and fails unless it ships `windolive.cmd`, both
   `windolive-brain.cmd` copies, the client, the brain's `python.exe` and
-  `LICENSE.txt`, the Start menu entry running `windolive.cmd`, the PATH entry,
+  `LICENSE.txt` with the third-party notices, the Start menu entry running `windolive.cmd`, the PATH entry,
   the setup pages and the upgrade code. The v0.2.0 MSI had no launchers, no
   Start menu entry and no setup pages (public #1440, #1462). The same script
   runs locally with msitools: `python3 scripts/ci/check_msi.py tables <msi>`.

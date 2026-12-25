@@ -26,15 +26,20 @@ pub mod bar;
 pub mod brain;
 pub mod cmdlog;
 pub mod cue;
+pub mod echo;
 pub mod frame;
+pub mod history;
 pub mod hooks;
 pub mod i18n;
 pub mod keys;
 pub mod launch;
+pub mod lessons;
 pub mod marks;
+pub mod mine;
 pub mod missed;
 pub mod names;
 pub mod paint;
+pub mod runlog;
 pub mod stop;
 pub mod teach;
 pub mod uia;
@@ -203,7 +208,23 @@ fn real(a: &Args, owner_token: Option<String>, output: impl FnMut(String)) -> Re
         let _ = windows::Win32::System::Console::SetConsoleCtrlHandler(Some(on_console), true);
     }
     let gate = Gate::terminal(a.yes).sharing(disclosure(a));
-    run_on_desktop(a, owner_token, gate, None, None, false, output)
+    let brain = Reached {
+        owner_token,
+        link: None,
+        wanted: std::sync::Arc::new(|| !win::monitor::stop_waits()),
+    };
+    run_on_desktop(a, brain, gate, None, None, false, output)
+}
+
+/// The brain a run on the desktop talks to.
+#[cfg(windows)]
+pub struct Reached {
+    /// The token it must prove (`RunHooks::owner_token`).
+    pub owner_token: Option<String>,
+    /// The connection, when it was made already.
+    pub link: Option<windolive_client_core::transport::WsTransport>,
+    /// False: the person stopped the run (`RunHooks::wanted`).
+    pub wanted: windolive_client_core::transport::Wanted,
 }
 
 /// A run with the real backends, as the command line and the app start it:
@@ -215,7 +236,7 @@ fn real(a: &Args, owner_token: Option<String>, output: impl FnMut(String)) -> Re
 #[cfg(windows)]
 pub fn run_on_desktop(
     a: &Args,
-    owner_token: Option<String>,
+    brain: Reached,
     gate: Gate,
     confirmer: Option<windolive_client_core::session::Confirmer>,
     progress: Option<Box<dyn FnMut(String)>>,
@@ -232,10 +253,12 @@ pub fn run_on_desktop(
         // The session owns the monitor; the hooks come off when it ends.
         user_events: Box::new(move || monitor.drain()),
         consent: Some(gate),
-        owner_token,
+        owner_token: brain.owner_token,
         confirmer,
         progress,
         wrong,
+        link: brain.link,
+        wanted: brain.wanted,
     };
     runner::run_with_output(CLIENT_NAME, a, backends, hooks, output)
 }
@@ -245,7 +268,7 @@ pub fn run_on_desktop(
 #[cfg(windows)]
 pub fn live_on_desktop(
     a: &Args,
-    owner_token: Option<String>,
+    brain: Reached,
     gate: Gate,
     confirmer: Option<windolive_client_core::session::Confirmer>,
     progress: Option<Box<dyn FnMut(String)>>,
@@ -259,10 +282,12 @@ pub fn live_on_desktop(
         target: FAKE_TARGET,
         user_events: Box::new(move || monitor.drain()),
         consent: Some(gate),
-        owner_token,
+        owner_token: brain.owner_token,
         confirmer,
         progress,
         wrong: false,
+        link: brain.link,
+        wanted: brain.wanted,
     };
     runner::run_live(CLIENT_NAME, a, backends, hooks, live, output)
 }

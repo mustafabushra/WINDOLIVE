@@ -184,6 +184,78 @@ pub fn typed(text: &str) -> Vec<Typed> {
     out
 }
 
+/// The clipboard's plain text format.
+pub const CF_UNICODETEXT: u32 = 13;
+/// The most the clipboard may hold for a paste to borrow it: more is not
+/// copied aside, and the text is typed with keys.
+pub const KEEP_MOST: usize = 64 * 1024 * 1024;
+
+/// A clipboard format whose data is a block of memory that can be copied
+/// aside and put back. The others are handles to drawing objects (a bitmap,
+/// a metafile, a palette), which Windows makes again from the memory formats
+/// beside them, an owner-drawn display, or another program's private handles.
+pub fn keeps_format(format: u32) -> bool {
+    const CF_BITMAP: u32 = 2;
+    const CF_METAFILEPICT: u32 = 3;
+    const CF_PALETTE: u32 = 9;
+    const CF_ENHMETAFILE: u32 = 14;
+    const CF_OWNERDISPLAY: u32 = 0x80;
+    const CF_DSPBITMAP: u32 = 0x82;
+    const CF_DSPMETAFILEPICT: u32 = 0x83;
+    const CF_DSPENHMETAFILE: u32 = 0x8E;
+    !matches!(
+        format,
+        CF_BITMAP
+            | CF_METAFILEPICT
+            | CF_PALETTE
+            | CF_ENHMETAFILE
+            | CF_OWNERDISPLAY
+            | CF_DSPBITMAP
+            | CF_DSPMETAFILEPICT
+            | CF_DSPENHMETAFILE
+            | 0x200..=0x2FF // CF_PRIVATEFIRST..=CF_PRIVATELAST
+            | 0x300..=0x3FF // CF_GDIOBJFIRST..=CF_GDIOBJLAST
+    )
+}
+
+/// A part of a typed text: words handed over whole in one paste, or keys.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Piece {
+    Paste(String),
+    Keys(String),
+}
+
+/// `text` as Windows gets it in Drive mode (0.9.17): each run of two or more
+/// characters is pasted whole, so no character can change places with
+/// another; a line break and a tab stay keys, because Return and Tab do
+/// something where they land (a search is sent, the next box is taken) that
+/// a pasted break does not; one character alone stays a key too, as it may
+/// be a letter a menu or a game waits for.
+pub fn pieces(text: &str) -> Vec<Piece> {
+    let mut out: Vec<Piece> = Vec::new();
+    let mut run = String::new();
+    let flush = |run: &mut String, out: &mut Vec<Piece>| {
+        if run.chars().count() >= 2 {
+            out.push(Piece::Paste(std::mem::take(run)));
+        } else if !run.is_empty() {
+            out.push(Piece::Keys(std::mem::take(run)));
+        }
+    };
+    for ch in text.replace("\r\n", "\n").chars() {
+        if matches!(ch, '\n' | '\r' | '\t') {
+            flush(&mut run, &mut out);
+            match out.last_mut() {
+                Some(Piece::Keys(keys)) => keys.push(ch),
+                _ => out.push(Piece::Keys(ch.to_string())),
+            }
+        } else {
+            run.push(ch);
+        }
+    }
+    flush(&mut run, &mut out);
+    out
+}
+
 /// Drive mode's pause between typed characters, in milliseconds (public
 /// #939). One `SendInput` burst of KEYEVENTF_UNICODE records dropped and
 /// repeated characters in Windows 11 Notepad while SendInput accepted every
@@ -427,6 +499,24 @@ pub fn require_on_target(
         }
     }
     Ok(())
+}
+
+/// One plain left click and nothing else.
+pub fn is_one_click(events: &[PlannedEvent]) -> bool {
+    let mut downs = 0;
+    for e in events {
+        match e {
+            PlannedEvent::MouseDown { button: Button::Left } => downs += 1,
+            PlannedEvent::MouseMove { .. } | PlannedEvent::MouseUp { button: Button::Left } => {}
+            PlannedEvent::MouseDown { .. } | PlannedEvent::MouseUp { .. } => return false,
+            PlannedEvent::Scroll { .. }
+            | PlannedEvent::KeyDown { .. }
+            | PlannedEvent::KeyUp { .. }
+            | PlannedEvent::Unicode { .. } => return false,
+            _ => {}
+        }
+    }
+    downs == 1
 }
 
 /// Where each press (button down, scroll) in `events` lands, in order,
@@ -906,6 +996,48 @@ pub fn records_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn typed_text_is_pasted_whole_and_breaks_stay_keys() {
+        let paste = |t: &str| Piece::Paste(t.into());
+        let keys = |t: &str| Piece::Keys(t.into());
+        // 0.9.16 on a laptop: this sentence came out with its letters in
+        // another order. Whole, it has no order to lose.
+        assert_eq!(
+            pieces("أرخص رحلة من جدة إلى تبوك"),
+            [paste("أرخص رحلة من جدة إلى تبوك")]
+        );
+        // Return and Tab act where they land: a search is sent, the next box taken.
+        assert_eq!(pieces("الطقس\n"), [paste("الطقس"), keys("\n")]);
+        assert_eq!(
+            pieces("one\r\ntwo\tthree"),
+            [paste("one"), keys("\n"), paste("two"), keys("\t"), paste("three")]
+        );
+        assert_eq!(pieces("a\n\nbc"), [keys("a\n\n"), paste("bc")]);
+        // One character may be a letter a menu waits for.
+        assert_eq!(pieces("y"), [keys("y")]);
+        assert_eq!(pieces("😀"), [keys("😀")]);
+        assert_eq!(pieces(""), []);
+        let whole: String = pieces("سطر 1\nسطر 2\t!")
+            .iter()
+            .map(|p| match p {
+                Piece::Paste(t) | Piece::Keys(t) => t.as_str(),
+            })
+            .collect();
+        assert_eq!(whole, "سطر 1\nسطر 2\t!", "nothing is lost or added");
+    }
+
+    #[test]
+    fn what_the_clipboard_held_is_kept_by_its_memory_formats() {
+        // Text, a picture's DIB, copied files and a program's own named format.
+        for format in [1, 13, 8, 17, 15, 0xC000, 0xC123] {
+            assert!(keeps_format(format), "{format}");
+        }
+        // Handles to drawing objects and private handles: not memory.
+        for format in [2, 3, 9, 14, 0x80, 0x82, 0x83, 0x8E, 0x200, 0x2FF, 0x300, 0x3FF] {
+            assert!(!keeps_format(format), "{format}");
+        }
+    }
 
     #[test]
     fn named_letters_function_and_layout_keys() {

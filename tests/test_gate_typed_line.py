@@ -224,3 +224,44 @@ def test_the_line_spans_the_session_not_one_gate(monkeypatch):
     out, line = asyncio.run(go())
     assert [v.action for v in out] == ["allow", "allow", "deny"], [(v.action, v.reason) for v in out]
     assert out[-1].reason.endswith(TYPED_LINE_NOTE) and line.text == "sudo ls", "a denied Return leaves the line"
+
+
+def test_the_question_before_a_return_gets_the_latest_text_not_every_text_glued(monkeypatch):
+    """0.9.16 on a laptop: three requests typed into a note, then a Return
+    asked "Press Enter after «...»" with all three texts as one sentence."""
+    as_brain_host(monkeypatch, "windows")
+    g, _ = run(['type "first note"', 'type "second note"', 'type "326"'], platform="windows", live=False)
+    assert g.typed_line == "first notesecond note326", "the checks still read the whole line"
+    assert g.line.last == "326"
+    g, _ = run(['type "one\\ntwo"'], platform="windows", live=False)
+    assert g.line.last == "two", "a text with its own Return: what follows it"
+    g, _ = run(['type "abc"', "press return"], platform="windows", live=False)
+    assert g.line.last == "" and g.typed_line == ""
+
+
+def test_return_on_the_page_of_a_writing_program_is_a_new_line_and_is_not_asked(monkeypatch):
+    """0.9.16, his choice on the card: in Notepad, Word and WordPad a Return
+    after typed text is a new line, and nothing is sent to anybody. Anywhere
+    else the same Return still asks, and what is denied stays denied."""
+    as_brain_host(monkeypatch, "windows")
+
+    def last(lines, page):
+        g = SafetyGate(platform="windows", live=False)
+
+        async def go():
+            v = None
+            for raw in lines:
+                cmd = parse_line(raw)
+                g.writer_page = page and raw.startswith("press")
+                v = await g.finalize(cmd, await g.assess(cmd))
+            return v
+
+        return asyncio.run(go())
+
+    note = ['type "أرخص رحلة"', "press return"]
+    assert last(note, page=False).action == "confirm", "a field nobody named: it may be a chat"
+    assert last(note, page=True).action == "allow"
+    assert last(['type "أرخص رحلة"', "press shift+return"], page=True).action == "allow"
+    # Only the question about sending goes away: a line that is denied on
+    # Return is denied in a note too (the gate only escalates there).
+    assert last(['type "su"', 'type "do ls"', "press return"], page=True).action == "deny"

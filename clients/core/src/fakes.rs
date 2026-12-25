@@ -10,7 +10,7 @@ use crate::backend::{Accessibility, AxAction, Backends, Capture, Frame, Input};
 use crate::marks::Mark;
 use crate::plan::{Held, PlannedEvent};
 use crate::privacy::{AxNode, CapturePlan, ProcessProbe, TargetBinding, WindowInfo};
-use crate::protocol::{AxElement, DisplayInfo, Mode};
+use crate::protocol::{AxElement, Device, DisplayInfo, Mode};
 
 /// 1280x800 JPEG: white, a blue button-sized block in the middle.
 pub const FIXTURE_JPEG: &[u8] = include_bytes!("../fixtures/frame.jpg");
@@ -82,9 +82,13 @@ pub struct FakeAccessibility {
     pub acted: Rc<RefCell<Vec<(String, AxAction)>>>,
     pub reads: Rc<RefCell<Vec<TargetBinding>>>,
     pub front: Rc<RefCell<Option<TargetBinding>>>,
+    pub open: Rc<RefCell<Vec<(String, String, bool)>>>,
 }
 
 impl Accessibility for FakeAccessibility {
+    fn open_windows(&mut self) -> Vec<(String, String, bool)> {
+        self.open.borrow().clone()
+    }
     fn front(&mut self) -> Option<TargetBinding> {
         *self.front.borrow()
     }
@@ -95,6 +99,16 @@ impl Accessibility for FakeAccessibility {
     fn act(&mut self, _target: TargetBinding, element: &AxElement, action: &AxAction) -> Result<&'static str, String> {
         let name = element.title.clone().or(element.label.clone()).unwrap_or_default();
         self.acted.borrow_mut().push((name, action.clone()));
+        if element.role == "document" && matches!(action, AxAction::Insert(_)) {
+            return Err(crate::backend::TYPE_KEYS.into()); // like Word's page
+        }
+        if let AxAction::Insert(text) = action
+            && element.role == "field"
+        {
+            for n in self.tree.borrow_mut().iter_mut().filter(|n| n.title == element.title) {
+                n.value = Some(text.clone());
+            }
+        }
         Ok(match action {
             AxAction::Press => "ax-press",
             AxAction::Focus => "ax-focus",
@@ -119,11 +133,20 @@ pub struct FakeInput {
     pub may_point: Rc<RefCell<bool>>,
     /// The marks on the screen now.
     pub shown: Rc<RefCell<Vec<Mark>>>,
+    /// Whether the fake's screen recording runs; None: a backend that
+    /// cannot tell, like every backend before `CommandResult.device`.
+    pub recording: Rc<RefCell<Option<bool>>>,
+    /// What had been opened each time a batch of commands was over.
+    pub batches: Rc<RefCell<Vec<usize>>>,
 }
 
 impl Input for FakeInput {
     fn may_point(&mut self, may: bool) {
         *self.may_point.borrow_mut() = may;
+    }
+    fn batch_done(&mut self) {
+        let opened = self.opened.borrow().len();
+        self.batches.borrow_mut().push(opened);
     }
     fn show(&mut self, marks: &[Mark]) {
         let mut shown = self.shown.borrow_mut();
@@ -141,7 +164,21 @@ impl Input for FakeInput {
     }
     fn window(&mut self, action: &str, name: &str) -> Result<&'static str, String> {
         self.opened.borrow_mut().push(format!("window {action} {name}"));
+        let mut recording = self.recording.borrow_mut();
+        match (action, *recording) {
+            ("record_start", Some(false)) => *recording = Some(true),
+            ("record_stop", Some(true)) => *recording = Some(false),
+            ("record_stop", Some(false)) => return Err("record_not_running".into()),
+            _ => {}
+        }
         Ok("window")
+    }
+    fn device(&self) -> Option<Device> {
+        self.recording.borrow().map(|on| Device {
+            recording: Some(on),
+            writing: None,
+            found: None,
+        })
     }
     fn post(
         &mut self,
@@ -216,9 +253,13 @@ pub struct FakeHandles {
     pub alive: Rc<RefCell<HashMap<u32, u64>>>,
     /// The app the fake reports in front (full screen).
     pub front: Rc<RefCell<Option<TargetBinding>>>,
+    /// The open windows the fake reports: (program, title, minimized).
+    pub open: Rc<RefCell<Vec<(String, String, bool)>>>,
     pub shown: Rc<RefCell<Vec<Mark>>>,
     pub may_point: Rc<RefCell<bool>>,
+    pub recording: Rc<RefCell<Option<bool>>>,
     pub opened: Rc<RefCell<Vec<String>>>,
+    pub batches: Rc<RefCell<Vec<usize>>>,
 }
 
 /// Fake backends. `target` makes the fake capture report frames from that
@@ -248,9 +289,12 @@ pub fn backends(target: Option<TargetBinding>) -> (Backends, FakeHandles) {
         fail_after: input.fail_after.clone(),
         alive: probe.alive.clone(),
         front: ax.front.clone(),
+        open: ax.open.clone(),
         opened: input.opened.clone(),
         shown: input.shown.clone(),
         may_point: input.may_point.clone(),
+        recording: input.recording.clone(),
+        batches: input.batches.clone(),
     };
     (
         Backends {

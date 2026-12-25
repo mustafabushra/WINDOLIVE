@@ -346,6 +346,28 @@ def test_saying_while_acting_or_waiting_is_not_a_question():
         assert result.status == "done" and result.turns == 2, turn
 
 
+def test_a_question_and_done_in_one_breath_is_a_question_not_a_result():
+    """0.9.10, "قفل تطبيق ChatGPT": the model asked what he meant and wrote
+    `done` in the same turn, and the voice said it had closed the program."""
+    brain, *_ = make(
+        'say "هل تقصد إغلاقه أو قفل الجهاز؟"\ndone "قفل تطبيق ChatGPT"\n',
+        max_turns=6,
+        dry_run=False,
+        app_response_timeout_s=0.01,
+    )
+    result = asyncio.run(brain.run("قفل تطبيق ChatGPT"))
+    assert result.status == "asked" and result.summary.endswith("؟")
+    # After real work, words with a question mark do not undo the result.
+    brain, *_ = make(
+        ["click 10 10\n", 'say "Done. Anything else?"\ndone "opened"\n'],
+        max_turns=6,
+        dry_run=False,
+        app_response_timeout_s=0.01,
+        early_done_threshold=None,
+    )
+    assert asyncio.run(brain.run("open the result")).status != "asked"
+
+
 def test_saying_while_drawing_is_not_a_question():
     # A say with a drawing shows the user something; the run keeps going.
     brain, provider, _, _ = make(

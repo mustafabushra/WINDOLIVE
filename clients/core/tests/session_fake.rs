@@ -251,14 +251,49 @@ fn private_background_session_acts_on_the_target_without_the_pointer() {
     assert_eq!(h.acted.borrow().len(), 2);
     assert!(h.posted.borrow().iter().all(|(m, _)| *m == Mode::Background));
 
-    // The element moved: the old table no longer holds.
+    // The element moved (0.9.12: a page that scrolled made every number
+    // stale): it is still the only "Search" button, so it is the one.
     h.tree.borrow_mut()[0].rect = [10, 10, 80, 30];
-    let r = command(
-        &mut brain,
-        &mut c,
-        json!([{"cmd_id": "c6", "line": "press #1", "frame_seq": 2, "mode": "background", "element": el(1)}]),
-    );
+    let press =
+        |id: &str| json!([{"cmd_id": id, "line": "press #1", "frame_seq": 2, "mode": "background", "element": el(1)}]);
+    let r = command(&mut brain, &mut c, press("c6"));
+    assert_eq!(r[0]["observed"]["via"], json!("ax-press"));
+    // A second one like it: which of them was meant is not assumed.
+    h.tree.borrow_mut().push(button("Search", [300, 10, 80, 30], true));
+    let r = command(&mut brain, &mut c, press("c7"));
     assert_eq!(r[0]["error"], json!("stale_target"));
+    h.tree.borrow_mut().pop();
+    // It became another control: the old table no longer holds.
+    h.tree.borrow_mut()[0].title = Some("Sign out".into());
+    let r = command(&mut brain, &mut c, press("c8"));
+    assert_eq!(r[0]["error"], json!("stale_target"));
+    h.tree.borrow_mut()[0].title = Some("Search".into());
+    // A click that names the control under its point: it runs while that
+    // control is still there, moved a little or not, and never otherwise.
+    let click = |id: &str, line: &str| json!([{"cmd_id": id, "line": line, "frame_seq": 2, "mode": "background", "element": el(1)}]);
+    h.tree.borrow_mut()[0].rect = [600, 300, 80, 30];
+    let r = command(&mut brain, &mut c, click("p1", "click 640 315"));
+    assert_eq!(r[0]["observed"]["via"], json!("pid-events"));
+    h.tree.borrow_mut()[0].rect = [610, 304, 90, 30];
+    let r = command(&mut brain, &mut c, click("p2", "double 640 315"));
+    assert_eq!(r[0]["observed"]["via"], json!("pid-events"));
+    let posted = h.posted.borrow().len();
+    // Moved from under the point.
+    h.tree.borrow_mut()[0].rect = [10, 10, 80, 30];
+    let r = command(&mut brain, &mut c, click("p3", "click 640 315"));
+    assert_eq!(r[0]["error"], json!("stale_target"));
+    // Another control stands there now.
+    h.tree.borrow_mut()[0].rect = [600, 300, 80, 30];
+    h.tree.borrow_mut()[0].title = Some("Delete".into());
+    let r = command(&mut brain, &mut c, click("p4", "click 640 315"));
+    assert_eq!(r[0]["error"], json!("stale_target"));
+    // A smaller one came up over it.
+    h.tree.borrow_mut()[0].title = Some("Search".into());
+    h.tree.borrow_mut().push(button("Close", [630, 305, 20, 20], true));
+    let r = command(&mut brain, &mut c, click("p5", "click 640 315"));
+    assert_eq!(r[0]["error"], json!("stale_target"));
+    h.tree.borrow_mut().pop();
+    assert_eq!(h.posted.borrow().len(), posted);
     // Queries answer with the target's elements only.
     brain.say("ax.query", json!({"query_id": "q1"}));
     c.pump(T).unwrap();
@@ -316,9 +351,42 @@ fn background_refuses_focus_stealing_element_lines_and_says_why() {
     // Pressing a button and typing into a field still run in Background.
     assert_eq!(r[3]["observed"]["via"], json!("ax-press"));
     assert_eq!(r[4]["observed"]["via"], json!("ax-insert"));
+    // The field is read again, so the brain knows that the text is there.
+    assert_eq!(r[4]["observed"]["typed"], json!("seen"));
+    assert!(r[3]["observed"].get("typed").is_none());
     let acted = h.acted.borrow();
     assert_eq!(acted.len(), 2, "the refused lines never reached the backend: {acted:?}");
     assert!(acted.iter().all(|(_, a)| *a != AxAction::Focus));
+}
+
+/// Word's page takes text from the keyboard only: the text is typed there
+/// when the agent has the screen, and nowhere else.
+#[test]
+fn text_for_a_word_processors_page_is_typed() {
+    for (mode, typed) in [(Mode::Drive, true), (Mode::Background, false)] {
+        let (mut c, mut brain, h) = session(mode, true);
+        c.cfg.drive_consent = typed;
+        let mut page = button("Page 1 content", [100, 100, 600, 400], true);
+        page.role = "document".into();
+        h.tree.borrow_mut().push(page);
+        assert!(c.capture_once().unwrap());
+        brain.expect("media");
+        brain.expect("media.frame.meta");
+        brain.expect("ax.elements");
+        let name = if typed { "drive" } else { "background" };
+        let r = command(
+            &mut brain,
+            &mut c,
+            json!([{"cmd_id": "c1", "line": r#"type #1 "a\nb""#, "frame_seq": 1, "mode": name,
+                    "element": {"table": "t1", "n": 1}}]),
+        );
+        assert_eq!(r[0]["ok"], json!(typed), "{r:?}");
+        assert_eq!(!h.posted.borrow().is_empty(), typed);
+        if typed {
+            // The fake cannot read the page: nobody knows how the text came out.
+            assert_eq!(r[0]["observed"]["typed"], json!("unread"));
+        }
+    }
 }
 
 #[test]
@@ -707,7 +775,10 @@ fn takeover_fires_while_a_batch_runs_and_the_rest_never_runs() {
         .clone();
     assert_eq!(results[0]["ok"], json!(true));
     for r in &results[1..] {
-        assert_eq!(r["error"], json!("bad_command: interrupted by the user"));
+        assert_eq!(
+            r["error"],
+            json!("bad_command: interrupted by the user (a mouse button)")
+        );
     }
     let keys: Vec<String> = h.posted.borrow().iter().map(|(_, e)| e.to_string()).collect();
     assert_eq!(
@@ -715,6 +786,30 @@ fn takeover_fires_while_a_batch_runs_and_the_rest_never_runs() {
         ["key_down shift", "key_up shift"],
         "c2 and c3 never posted, shift let go"
     );
+}
+
+#[test]
+fn using_the_mouse_during_a_wait_is_no_takeover() {
+    let (mut c, mut brain, _h) = drive_session();
+    c.set_user_monitor(monitor(vec![vec![CLICK], vec![], vec![CLICK], vec![], vec![CLICK]]));
+    brain.say("computer.commands", json!({"cmds": [cmd("c1", "wait 40")]}));
+    for _ in 0..200 {
+        c.pump(T).unwrap();
+        if !c.results.is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    let r = brain.expect("computer.command.results")["results"].clone();
+    assert_eq!(r[0]["ok"], json!(true), "{r:?}");
+    // A step behind the wait is the agent's: the person comes first.
+    c.set_user_monitor(monitor(vec![vec![CLICK]]));
+    brain.say(
+        "computer.commands",
+        json!({"cmds": [cmd("c2", "wait 40"), cmd("c3", "press a")]}),
+    );
+    c.pump(T).unwrap();
+    assert_eq!(brain.expect("computer.input.nack")["cmd_ids"], json!(["c2", "c3"]));
 }
 
 #[test]
@@ -748,6 +843,23 @@ fn escape_twice_mid_batch_stops_before_the_next_command_in_any_mode() {
     let r = command(&mut brain, &mut c, json!([bg("c4", 40)]));
     assert_eq!(r[0]["error"], json!("bad_command: stopped by the user"));
     assert_eq!(h.posted.borrow().len(), 3);
+}
+
+#[test]
+fn a_level_set_beside_a_job_leaves_the_key_the_job_holds() {
+    // The brain sets the volume beside a running job, under an id of its
+    // own ("q_…"). The job's held key stays down and nothing is typed.
+    let (mut c, mut brain, h) = drive_session();
+    command(&mut brain, &mut c, json!([cmd("c1", "hold control")]));
+    let before = h.posted.borrow().len();
+    let r = command(
+        &mut brain,
+        &mut c,
+        json!([cmd("q_000000000001", "window volume \"30\"")]),
+    );
+    assert_eq!(r[0]["cmd_id"], json!("q_000000000001"));
+    assert!(!h.held.borrow().is_empty(), "the job still holds its key");
+    assert_eq!(h.posted.borrow().len(), before, "a level is not typed or clicked");
 }
 
 #[test]
@@ -840,6 +952,45 @@ fn window_lines_change_windows_only_with_real_control() {
     assert!(h.opened.borrow().is_empty() && h.posted.borrow().is_empty());
 }
 
+/// Every result carries what the device is doing after the line, worked or
+/// not: the brain knows a recording runs without anyone telling it.
+#[test]
+fn every_result_says_whether_the_screen_is_being_recorded() {
+    let (mut c, mut brain, h) = session(Mode::Drive, false);
+    c.cfg.drive_consent = true;
+    let line = |id: &str, line: &str| json!([{"cmd_id": id, "line": line, "frame_seq": 1, "mode": "drive"}]);
+    // A backend that cannot tell says nothing: the state is unknown.
+    let r = command(&mut brain, &mut c, line("c0", "window front \"Notepad\""));
+    assert!(r[0].get("device").is_none(), "{}", r[0]);
+    *h.recording.borrow_mut() = Some(false);
+    let r = command(&mut brain, &mut c, line("c1", "window front \"Notepad\""));
+    assert_eq!(r[0]["device"], json!({"recording": false}));
+    let r = command(&mut brain, &mut c, line("c2", "window record_start"));
+    assert_eq!(
+        (&r[0]["ok"], &r[0]["device"]),
+        (&json!(true), &json!({"recording": true}))
+    );
+    // A line about something else, and one that fails, still say it.
+    let r = command(&mut brain, &mut c, line("c3", "window front \"Notepad\""));
+    assert_eq!(r[0]["device"], json!({"recording": true}));
+    let r = command(&mut brain, &mut c, line("c4", "click 1"));
+    assert_eq!(
+        (&r[0]["ok"], &r[0]["device"]),
+        (&json!(false), &json!({"recording": true})),
+        "{}",
+        r[0]
+    );
+    let r = command(&mut brain, &mut c, line("c5", "window record_stop"));
+    assert_eq!(r[0]["device"], json!({"recording": false}));
+    let r = command(&mut brain, &mut c, line("c6", "window record_stop"));
+    assert_eq!(
+        (&r[0]["ok"], &r[0]["device"]),
+        (&json!(false), &json!({"recording": false})),
+        "{}",
+        r[0]
+    );
+}
+
 /// The pointer shows the person where things happen only while it is the
 /// agent's: with a target app, or in Background mode, it stays theirs.
 #[test]
@@ -856,6 +1007,22 @@ fn only_full_screen_with_real_control_may_move_the_pointer_to_show_a_step() {
     let r = command(&mut brain, &mut c, line);
     assert_eq!(r[0]["observed"]["via"], json!("window"), "{}", r[0]);
     assert!(*h.may_point.borrow());
+}
+
+/// What a backend keeps for the lines that come with an `open` (a window
+/// still to come, on Windows) ends with those lines: it is told once, after
+/// the last of them, and not between them.
+#[test]
+fn the_backend_is_told_when_the_commands_sent_together_are_over() {
+    let (mut c, mut brain, h) = session(Mode::Drive, false);
+    c.cfg.drive_consent = true;
+    let batch = json!([
+        {"cmd_id": "c1", "line": "open \"fixtureapp\"", "frame_seq": 1, "mode": "drive"},
+        {"cmd_id": "c2", "line": "press control+n", "frame_seq": 1, "mode": "drive"},
+    ]);
+    let r = command(&mut brain, &mut c, batch);
+    assert_eq!(r.len(), 2, "{r:?}");
+    assert_eq!(*h.batches.borrow(), [1]);
 }
 
 #[test]
@@ -937,7 +1104,10 @@ fn stop_cuts_a_wait_short_and_drops_what_follows() {
         json!({"scope": "user-input", "cmd_ids": ["c2", "c3"], "released": ["shift"]})
     );
     let refused = brain.expect("computer.command.results")["results"].clone();
-    assert_eq!(refused[1]["error"], json!("bad_command: interrupted by the user"));
+    assert_eq!(
+        refused[1]["error"],
+        json!("bad_command: interrupted by the user (a mouse button)")
+    );
 
     // The brain ends the task: nothing is sent back, and Shift comes up.
     // (Its next commands carry new ids, as every command does.)
@@ -1408,4 +1578,243 @@ fn marks_are_drawn_for_the_person_and_go_when_something_is_done() {
     assert_eq!(h.shown.borrow().len(), 1);
     run(&mut brain, &mut c, "clear");
     assert!(h.shown.borrow().is_empty());
+}
+
+// ------------------------------------------------------- the brain's stop
+
+#[test]
+fn the_brains_stop_drops_what_is_held_and_is_answered() {
+    let (mut c, mut brain, h) = drive_session();
+    let batch = json!({"cmds": [cmd("c1", "hold shift"), cmd("c2", "wait 5000"), cmd("c3", "press a")]});
+    brain.say("computer.commands", batch);
+    c.pump(T).unwrap();
+    brain.expect("computer.command.results"); // c1 ran; c2 waits
+    brain.say("computer.stop", json!({"stop_id": 4}));
+    c.pump(T).unwrap();
+    assert_eq!(
+        brain.expect("computer.stopped"),
+        json!({"stop_id": 4, "cmd_ids": ["c2", "c3"], "released": ["shift"]})
+    );
+    let dropped = brain.expect("computer.command.results")["results"].clone();
+    assert_eq!(dropped[0]["error"], json!("bad_command: stopped"));
+    assert_eq!(dropped[1]["error"], json!("bad_command: stopped"));
+    c.pump(Duration::ZERO).unwrap();
+    assert!(brain.idle());
+    let posted: Vec<String> = h.posted.borrow().iter().map(|(_, e)| e.to_string()).collect();
+    assert_eq!(posted, ["key_down shift", "key_up shift"], "never `press a`");
+    // With nothing held it still answers: the brain waits for this.
+    brain.say("computer.stop", json!({"stop_id": 5}));
+    c.pump(T).unwrap();
+    assert_eq!(
+        brain.expect("computer.stopped"),
+        json!({"stop_id": 5, "cmd_ids": [], "released": []})
+    );
+}
+
+#[test]
+fn a_stop_that_arrives_behind_a_batch_comes_before_the_batchs_next_command() {
+    // Both are on the wire before the client reads: the commands first.
+    let (mut c, mut brain, h) = drive_session();
+    brain.say(
+        "computer.commands",
+        json!({"cmds": [cmd("c1", "press a"), cmd("c2", "press b")]}),
+    );
+    brain.say("computer.stop", json!({"stop_id": 1}));
+    for _ in 0..4 {
+        c.pump(Duration::from_millis(20)).unwrap();
+    }
+    let stopped = brain.expect("computer.stopped");
+    assert_eq!(stopped["cmd_ids"], json!(["c1", "c2"]), "{stopped}");
+    assert!(h.posted.borrow().is_empty(), "nothing was pressed after the stop");
+}
+
+type Hook = std::rc::Rc<std::cell::RefCell<Option<Box<dyn FnMut()>>>>;
+
+/// Sends the brain's stop when the first piece of a text has been typed.
+struct StopsMidway {
+    inner: Box<dyn Input>,
+    after_first: Hook,
+}
+
+impl Input for StopsMidway {
+    fn name(&self) -> &'static str {
+        self.inner.name()
+    }
+
+    fn post(
+        &mut self,
+        events: &[PlannedEvent],
+        mode: Mode,
+        target: Option<TargetBinding>,
+    ) -> Result<&'static str, String> {
+        let out = self.inner.post(events, mode, target);
+        if let Some(mut hook) = self.after_first.borrow_mut().take() {
+            hook();
+        }
+        out
+    }
+
+    fn release_all(&mut self) -> Result<Vec<String>, String> {
+        self.inner.release_all()
+    }
+}
+
+#[test]
+fn a_stop_cuts_a_long_text_while_it_is_typed() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use windolive_client_core::session::TYPE_PIECE;
+
+    let (client_end, brain_end) = mem_pair();
+    let (mut backends, h) = fakes::backends(None);
+    let hook: Hook = Rc::new(RefCell::new(None));
+    backends.input = Box::new(StopsMidway {
+        inner: backends.input,
+        after_first: hook.clone(),
+    });
+    let mut cfg = ClientConfig::new("windolive-test/0.1");
+    cfg.mode = Mode::Drive;
+    cfg.drive_consent = true;
+    let brain = Rc::new(RefCell::new(Brain(brain_end)));
+    brain
+        .borrow_mut()
+        .say("session.created", json!({"session": "s_1", "brain": "windolive/0.2"}));
+    let mut c = Client::new(cfg, client_end, backends);
+    c.start(Duration::from_secs(1)).unwrap();
+    brain.borrow_mut().expect("session.create");
+    assert!(c.capture_once().unwrap());
+    while !brain.borrow_mut().idle() {}
+
+    let text = "a".repeat(TYPE_PIECE * 3);
+    let b = brain.clone();
+    *hook.borrow_mut() = Some(Box::new(move || {
+        b.borrow_mut().say("computer.stop", json!({"stop_id": 9}));
+    }));
+    brain.borrow_mut().say(
+        "computer.commands",
+        json!({"cmds": [cmd("c1", &format!("type \"{text}\"")), cmd("c2", "press return")]}),
+    );
+    for _ in 0..4 {
+        c.pump(Duration::from_millis(20)).unwrap();
+    }
+    let mut brain = brain.borrow_mut();
+    let cut = brain.expect("computer.command.results")["results"].clone();
+    assert_eq!(cut[0]["cmd_id"], json!("c1"));
+    assert_eq!(cut[0]["error"], json!("bad_command: stopped"), "{cut}");
+    let stopped = brain.expect("computer.stopped");
+    assert_eq!(stopped["cmd_ids"], json!(["c1", "c2"]), "{stopped}");
+    let typed: usize = h
+        .posted
+        .borrow()
+        .iter()
+        .filter(|(_, e)| e.to_string().starts_with("unicode"))
+        .count();
+    let all: Vec<String> = h.posted.borrow().iter().map(|(_, e)| e.to_string()).collect();
+    assert!(
+        !all.iter().any(|e| e.contains("return")),
+        "Enter never pressed: {all:?}"
+    );
+    assert_eq!(typed, 1, "only the first piece went out: {all:?}");
+}
+
+/// A program that takes one piece of a text and is slow about it.
+struct Slow {
+    inner: Box<dyn Input>,
+}
+
+impl Input for Slow {
+    fn name(&self) -> &'static str {
+        self.inner.name()
+    }
+
+    fn post(
+        &mut self,
+        events: &[PlannedEvent],
+        mode: Mode,
+        target: Option<TargetBinding>,
+    ) -> Result<&'static str, String> {
+        std::thread::sleep(Duration::from_millis(30));
+        self.inner.post(events, mode, target)
+    }
+
+    fn release_all(&mut self) -> Result<Vec<String>, String> {
+        self.inner.release_all()
+    }
+}
+
+/// 0.9.19: Word took 31 s for one line; the brain had called it failed at 30.
+#[test]
+fn a_line_a_slow_program_holds_up_ends_by_itself_and_says_so() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use windolive_client_core::session::{TYPE_MOST, TYPE_PIECE};
+
+    assert!(TYPE_MOST < Duration::from_secs(30), "the brain's wait for a line");
+    let (client_end, brain_end) = mem_pair();
+    let (mut backends, h) = fakes::backends(None);
+    backends.input = Box::new(Slow { inner: backends.input });
+    let mut cfg = ClientConfig::new("windolive-test/0.1");
+    cfg.mode = Mode::Drive;
+    cfg.drive_consent = true;
+    cfg.type_most = Duration::from_millis(50);
+    let brain = Rc::new(RefCell::new(Brain(brain_end)));
+    brain
+        .borrow_mut()
+        .say("session.created", json!({"session": "s_1", "brain": "windolive/0.2"}));
+    let mut c = Client::new(cfg, client_end, backends);
+    c.start(Duration::from_secs(1)).unwrap();
+    brain.borrow_mut().expect("session.create");
+    assert!(c.capture_once().unwrap());
+    while !brain.borrow_mut().idle() {}
+    let text = "a".repeat(TYPE_PIECE * 6);
+    brain.borrow_mut().say(
+        "computer.commands",
+        json!({"cmds": [cmd("c1", &format!("type \"{text}\""))]}),
+    );
+    for _ in 0..4 {
+        c.pump(Duration::from_millis(20)).unwrap();
+    }
+    let ran = brain.borrow_mut().expect("computer.command.results")["results"].clone();
+    let error = ran[0]["error"].as_str().unwrap_or_default();
+    assert!(error.starts_with("type_app_busy"), "{ran}");
+    let pieces = h
+        .posted
+        .borrow()
+        .iter()
+        .filter(|(_, e)| e.to_string().starts_with("unicode"))
+        .count();
+    assert!((1..6).contains(&pieces), "{pieces} pieces");
+}
+
+// ---------------------------------------------- the open windows, for the planner
+
+#[test]
+fn the_open_windows_are_told_in_full_screen_and_never_with_a_target_app() {
+    let windows = vec![
+        ("Notepad".to_string(), "notes.txt".to_string(), false),
+        ("Chrome".to_string(), "Bank - Incognito".to_string(), false),
+        ("Word".to_string(), "Report".to_string(), true),
+    ];
+    let (mut c, mut brain, h) = session(Mode::Drive, false);
+    *h.open.borrow_mut() = windows.clone();
+    assert!(c.capture_once().unwrap());
+    while !brain.idle() {}
+    brain.say("ax.query", json!({"query_id": "q1"}));
+    c.pump(T).unwrap();
+    let r = brain.expect("ax.result");
+    assert_eq!(
+        r["open"],
+        json!([{"app": "Notepad", "title": "notes.txt"}, {"app": "Word", "title": "Report", "minimized": true}]),
+        "the private window is not named"
+    );
+
+    // Bound to one app: no other app is ever named.
+    let (mut c, mut brain, h) = session(Mode::Background, true);
+    *h.open.borrow_mut() = windows;
+    assert!(c.capture_once().unwrap());
+    while !brain.idle() {}
+    brain.say("ax.query", json!({"query_id": "q2"}));
+    c.pump(T).unwrap();
+    let r = brain.expect("ax.result");
+    assert!(r.get("open").is_none(), "{r}");
 }

@@ -11,15 +11,25 @@ use windows::Win32::Media::Audio::{
 use windows::core::PSTR;
 
 use crate::app;
+use crate::echo::Feed;
 
 /// Plays the agent's voice as it arrives; `flush` stops it at once (the
-/// person talked over it, or Live ended).
+/// person talked over it, or Live ended). The speaker itself never stops
+/// while it is open: it gets silence between replies (echo.rs says why).
 pub struct Player {
     handle: HWAVEOUT,
+    /// The voice that Windows was not given yet.
+    feed: Feed,
     /// Buffers handed to Windows, oldest first, kept until played.
     queue: VecDeque<(Box<WAVEHDR>, Vec<u8>)>,
-    /// When the last queued sound should end (a little after, to be safe).
+    /// When the last voice handed over should end (a little after, to be safe).
     until: Instant,
+}
+
+/// What the speaker was given just now. `afresh`: it had run out.
+pub struct Given {
+    pub pcm: Vec<u8>,
+    pub afresh: bool,
 }
 
 impl Player {
@@ -41,19 +51,37 @@ impl Player {
         }
         Ok(Player {
             handle,
+            feed: Feed::default(),
             queue: VecDeque::new(),
             until: Instant::now(),
         })
     }
 
-    /// Queue `pcm` after what is already playing.
-    pub fn play(&mut self, pcm: &[u8]) {
+    /// Say `pcm` after what is already playing.
+    pub fn say(&mut self, pcm: &[u8]) {
+        self.feed.push(pcm);
+    }
+
+    /// Hands Windows the next pieces, voice or silence, so that it never runs
+    /// out. Called about a hundred times a second.
+    pub fn keep_on(&mut self) -> Vec<Given> {
         self.reap();
-        let pcm = &pcm[..pcm.len() & !1];
-        if pcm.is_empty() {
-            return;
+        let mut given = Vec::new();
+        while self.queue.len() < Feed::AHEAD {
+            let afresh = self.queue.is_empty();
+            let (pcm, voice) = self.feed.piece();
+            if !self.write(pcm.clone()) {
+                break; // no speaker any more: the voice goes by unheard
+            }
+            if voice {
+                self.until = Instant::now() + app::pcm_duration(self.queue.len() * Feed::PIECE);
+            }
+            given.push(Given { pcm, afresh });
         }
-        let mut data = pcm.to_vec();
+        given
+    }
+
+    fn write(&mut self, mut data: Vec<u8>) -> bool {
         let mut header = Box::new(WAVEHDR {
             lpData: PSTR(data.as_mut_ptr()),
             dwBufferLength: data.len() as u32,
@@ -61,37 +89,31 @@ impl Player {
         });
         let size = size_of::<WAVEHDR>() as u32;
         // SAFETY: the header and its data stay in `queue` until Windows is
-        // done with them (reap, flush or drop unprepare them first).
+        // done with them (reap or drop unprepare them first).
         let ok = unsafe {
             waveOutPrepareHeader(self.handle, &mut *header, size) == 0
                 && waveOutWrite(self.handle, &mut *header, size) == 0
         };
-        if !ok {
+        if ok {
+            self.queue.push_back((header, data));
+        } else {
             // SAFETY: unprepare is harmless on a header that was not prepared.
             unsafe {
                 waveOutUnprepareHeader(self.handle, &mut *header, size);
             }
-            return;
         }
-        let now = Instant::now();
-        self.until = self.until.max(now) + app::pcm_duration(pcm.len());
-        self.queue.push_back((header, data));
+        ok
     }
 
-    /// The agent is talking (sound queued and not over yet).
-    pub fn playing(&mut self) -> bool {
-        self.reap();
-        !self.queue.is_empty() && Instant::now() < self.until
+    /// The agent is talking (voice waiting, or not over yet).
+    pub fn playing(&self) -> bool {
+        self.feed.holds() || Instant::now() < self.until
     }
 
-    /// Stop now and drop what is queued.
+    /// Stop and drop what is waiting. What Windows has in hand (100 ms at
+    /// most) still plays: taking it back would break the stream.
     pub fn flush(&mut self) {
-        // SAFETY: reset returns every queued buffer as done.
-        unsafe {
-            waveOutReset(self.handle);
-        }
-        self.reap();
-        self.until = Instant::now();
+        self.feed.clear();
     }
 
     fn reap(&mut self) {
@@ -107,9 +129,9 @@ impl Player {
 
 impl Drop for Player {
     fn drop(&mut self) {
-        self.flush();
-        // SAFETY: every buffer is returned by the reset above.
+        // SAFETY: the reset returns every queued buffer as done.
         unsafe {
+            waveOutReset(self.handle);
             for (header, _) in self.queue.iter_mut() {
                 waveOutUnprepareHeader(self.handle, &mut **header, size_of::<WAVEHDR>() as u32);
             }

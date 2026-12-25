@@ -103,8 +103,60 @@ pub enum Line {
     },
 }
 
+/// What `window volume "..."` and `window brightness "..."` ask for, in
+/// percent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Level {
+    /// "50"
+    To(u8),
+    /// "+10", "-10"
+    By(i8),
+    /// "up 80": raise it to 80. When it is above that already, by 80.
+    Up(u8),
+    /// "down 20": lower it to 20. When it is below that already, by 20.
+    Down(u8),
+    /// "back": as it was before the last change.
+    Back,
+}
+
+impl Level {
+    pub fn parse(s: &str) -> Option<Level> {
+        let number = |d: &str| -> Option<u8> {
+            let plain = (1..=3).contains(&d.len()) && d.bytes().all(|b| b.is_ascii_digit());
+            plain.then(|| d.parse().ok()).flatten().filter(|n| *n <= 100)
+        };
+        let s = s.trim();
+        if s == "back" {
+            Some(Level::Back)
+        } else if let Some(d) = s.strip_prefix("up ") {
+            number(d).map(Level::Up)
+        } else if let Some(d) = s.strip_prefix("down ") {
+            number(d).map(Level::Down)
+        } else if let Some(d) = s.strip_prefix('+') {
+            number(d).map(|n| Level::By(n as i8))
+        } else if let Some(d) = s.strip_prefix('-') {
+            number(d).map(|n| Level::By(-(n as i8)))
+        } else {
+            number(s).map(Level::To)
+        }
+    }
+
+    /// The level to set, from the one it is at now and the one before.
+    pub fn aim(self, now: u8, before: Option<u8>) -> Option<u8> {
+        Some(match self {
+            Level::To(n) => n,
+            Level::By(d) => (i16::from(now) + i16::from(d)).clamp(0, 100) as u8,
+            Level::Up(n) if n >= now => n,
+            Level::Up(n) => now.saturating_add(n).min(100),
+            Level::Down(n) if n <= now => n,
+            Level::Down(n) => now.saturating_sub(n),
+            Level::Back => return before,
+        })
+    }
+}
+
 /// What `window` can do to a window.
-pub const WINDOW_ACTIONS: [&str; 16] = [
+pub const WINDOW_ACTIONS: [&str; 41] = [
     "minimize",
     "maximize",
     "restore",
@@ -121,10 +173,48 @@ pub const WINDOW_ACTIONS: [&str; 16] = [
     "undo_files",
     "brighter",
     "dimmer",
+    "volume",
+    "brightness",
+    "mute",
+    "unmute",
+    "move_files",
+    "copy_files",
+    "rename_file",
+    "rename_back",
+    "delete_files",
+    "latest_file",
+    "select_file",
+    "empty_bin",
+    "record_start",
+    "record_stop",
+    "hide_icons",
+    "show_icons",
+    "save_as",
+    "teach",
+    "lessons",
+    "settings",
+    "memory",
+    "problems",
+    "show_moved",
+    "bluetooth_on",
+    "bluetooth_off",
 ];
 pub const MAX_TYPE_CHARS: usize = 2_000;
 pub const MAX_WAIT_MS: u64 = 10_000;
 pub const MAX_OPEN_CHARS: usize = 200;
+/// A link is longer than a name: a search in Arabic takes six characters of
+/// address for every letter.
+pub const MAX_LINK_CHARS: usize = 2000;
+
+/// How long the target of `open` may be: a link's limit, or a name's.
+pub fn open_limit(target: &str) -> usize {
+    let lower = target.to_ascii_lowercase();
+    if ["https://", "http://", "mailto:"].iter().any(|s| lower.starts_with(s)) {
+        MAX_LINK_CHARS
+    } else {
+        MAX_OPEN_CHARS
+    }
+}
 
 impl Line {
     pub fn is_element(&self) -> bool {
@@ -358,7 +448,7 @@ pub fn parse(line: &str) -> Result<Line, String> {
         "open" => {
             let target = unquote(quoted)?;
             if target.trim().is_empty()
-                || target.chars().count() > MAX_OPEN_CHARS
+                || target.chars().count() > open_limit(&target)
                 || target.chars().any(char::is_control)
             {
                 return Err("open needs an app or folder name".into());
@@ -377,6 +467,41 @@ pub fn parse(line: &str) -> Result<Line, String> {
             let name = unquote(name)?;
             if name.chars().count() > MAX_OPEN_CHARS || name.chars().any(char::is_control) {
                 return Err("bad window name".into());
+            }
+            if matches!(action.as_str(), "volume" | "brightness") && Level::parse(&name).is_none() {
+                return Err(format!(
+                    "{action} needs a level: \"50\", \"+10\", \"-10\", \"up 80\", \"down 20\" or \"back\""
+                ));
+            }
+            if action == "save_as"
+                && !name
+                    .split_once('/')
+                    .is_some_and(|(to, n)| !to.trim().is_empty() && !n.trim().is_empty())
+            {
+                return Err("save_as needs a folder and a name: \"Desktop/Report\"".into());
+            }
+            if matches!(action.as_str(), "delete_files" | "latest_file" | "select_file")
+                && !name
+                    .rsplit_once('/')
+                    .is_some_and(|(at, n)| !at.trim().is_empty() && !n.trim().is_empty())
+            {
+                return Err(format!("{action} needs a folder and a name: \"Desktop/Old report\""));
+            }
+            if action == "rename_file"
+                && !match name.rsplit_once(" > ") {
+                    Some((what, new)) => {
+                        !new.trim().is_empty()
+                            && what
+                                .rsplit_once('/')
+                                .is_some_and(|(at, n)| !at.trim().is_empty() && !n.trim().is_empty())
+                    }
+                    None => !name.trim().is_empty() && !name.contains(['/', '>']),
+                }
+            {
+                return Err("rename_file needs a folder, a name and the new name: \"Desktop/Old > New\"".into());
+            }
+            if matches!(action.as_str(), "move_files" | "copy_files") && name.trim().is_empty() {
+                return Err(format!("{action} needs a folder: \"Desktop\""));
             }
             Line::Window {
                 action,
@@ -449,6 +574,18 @@ fn element(verb: &str, right: bool, rest: &str) -> Result<Line, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 0.9.11: an Arabic search of seven words is over 200 characters once
+    /// it is a link, and the whole job failed.
+    #[test]
+    fn a_link_may_be_longer_than_a_name() {
+        let link = format!("https://www.google.com/search?q={}", "%D8%AA".repeat(100));
+        assert!(link.len() > MAX_OPEN_CHARS);
+        assert!(matches!(parse(&format!("open \"{link}\"")), Ok(Line::Open { .. })));
+        let long = format!("https://example.com/{}", "a".repeat(MAX_LINK_CHARS));
+        assert!(parse(&format!("open \"{long}\"")).is_err());
+        assert!(parse(&format!("open \"{}\"", "a".repeat(MAX_OPEN_CHARS + 1))).is_err());
+    }
 
     #[test]
     fn parses_the_demo_script_and_elements() {
@@ -600,6 +737,34 @@ mod tests {
         };
         assert_eq!(parse(r#"window minimize "Downloads""#), w("minimize", "Downloads"));
         assert_eq!(parse("window Maximize"), w("maximize", ""));
+        assert_eq!(parse(r#"window volume "50""#), w("volume", "50"));
+        assert_eq!(parse(r#"window move_files "Desktop""#), w("move_files", "Desktop"));
+        assert_eq!(parse("window empty_bin"), w("empty_bin", ""));
+        assert_eq!(
+            parse(r#"window delete_files "Desktop/Old report""#),
+            w("delete_files", "Desktop/Old report")
+        );
+        // Never without a name: that would be "whatever is selected".
+        assert!(parse("window delete_files").is_err());
+        assert!(parse(r#"window delete_files "Desktop""#).is_err());
+        assert_eq!(parse("window hide_icons"), w("hide_icons", ""));
+        assert_eq!(
+            parse(r#"window rename_file "Desktop/تقرير > تقرير نهائي""#),
+            w("rename_file", "Desktop/تقرير > تقرير نهائي")
+        );
+        assert_eq!(parse(r#"window rename_file "Trip""#), w("rename_file", "Trip"));
+        for bad in ["", "Report > Final", "Desktop/Report > ", "Desktop/Report", " > Final"] {
+            assert!(parse(&format!("window rename_file {bad:?}")).is_err(), "{bad}");
+        }
+        assert_eq!(
+            parse(r#"window save_as "Desktop/قصيدة""#),
+            w("save_as", "Desktop/قصيدة")
+        );
+        for bad in ["", "Desktop", "/x", "Desktop/ "] {
+            assert!(parse(&format!("window save_as {bad:?}")).is_err(), "{bad}");
+        }
+        assert_eq!(parse(r#"window brightness "up 80""#), w("brightness", "up 80"));
+        assert_eq!(parse("window mute"), w("mute", ""));
         assert_eq!(parse(r#"window sort_date "التنزيلات""#), w("sort_date", "التنزيلات"));
         for bad in [
             "window",
@@ -655,5 +820,40 @@ mod tests {
         }
         let long = format!("type \"{}\"", "a".repeat(MAX_TYPE_CHARS + 1));
         assert!(parse(&long).is_err());
+    }
+
+    #[test]
+    fn a_level_is_a_percentage_and_nothing_else() {
+        for (said, level) in [
+            ("50", Level::To(50)),
+            ("0", Level::To(0)),
+            ("100", Level::To(100)),
+            ("+10", Level::By(10)),
+            ("-100", Level::By(-100)),
+            ("up 80", Level::Up(80)),
+            ("down 20", Level::Down(20)),
+            ("back", Level::Back),
+        ] {
+            assert_eq!(Level::parse(said), Some(level), "{said}");
+        }
+        for bad in ["", "101", "1000", "50%", "loud", "+", "--5", "+-5", "up", "up +5", "٥٠"] {
+            assert_eq!(Level::parse(bad), None, "{bad}");
+            assert!(parse(&format!("window volume \"{bad}\"")).is_err(), "{bad}");
+        }
+        assert!(parse("window volume").is_err());
+    }
+
+    #[test]
+    fn a_level_goes_the_way_it_was_said() {
+        assert_eq!(Level::To(50).aim(90, None), Some(50));
+        assert_eq!(Level::By(10).aim(95, None), Some(100));
+        assert_eq!(Level::By(-10).aim(5, None), Some(0));
+        assert_eq!(Level::Up(80).aim(40, None), Some(80));
+        assert_eq!(Level::Up(80).aim(80, None), Some(80));
+        assert_eq!(Level::Up(10).aim(40, None), Some(50), "raising never lowers");
+        assert_eq!(Level::Down(20).aim(60, None), Some(20));
+        assert_eq!(Level::Down(20).aim(15, None), Some(0), "lowering never raises");
+        assert_eq!(Level::Back.aim(50, Some(30)), Some(30));
+        assert_eq!(Level::Back.aim(50, None), None);
     }
 }

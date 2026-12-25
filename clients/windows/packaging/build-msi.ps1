@@ -33,7 +33,7 @@ param(
   [ValidatePattern('^[0-9a-fA-F]{64}$')] [string] $PythonSha256 = "9e35319bffedab8b36ad44d8f377cb4f1733bcec257a0b6d04d94f01486ddb38",
   # A full Python of the same major.minor that runs pip (CI: actions/setup-python).
   [string] $HostPython = "python",
-  [string] $Version = "0.9.8",
+  [string] $Version = "0.9.20",
   [string] $WixVersion = "5.0.2"
 )
 
@@ -59,14 +59,14 @@ $CargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME ".c
 $PreviousRustFlags = $env:RUSTFLAGS
 try {
   $env:RUSTFLAGS = "-C target-feature=+crt-static --remap-path-prefix=$Root=windolive --remap-path-prefix=$CargoHome=cargo"
-  cargo build --locked --release --manifest-path (Join-Path $Root "clients\Cargo.toml") -p windolive-windows --bin windolive-windows --bin windolive-app
+  cargo build --locked --release --manifest-path (Join-Path $Root "clients\Cargo.toml") -p windolive-windows -p windolive-page-bridge --bin windolive-windows --bin windolive-app --bin windolive-page-bridge
   if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
 } finally {
   $env:RUSTFLAGS = $PreviousRustFlags
 }
 # The command line client and the app (the Start menu entry: tray icon,
 # push to talk, no console window).
-foreach ($Exe in @("windolive-windows.exe", "windolive-app.exe")) {
+foreach ($Exe in @("windolive-windows.exe", "windolive-app.exe", "windolive-page-bridge.exe")) {
   Copy-Item -LiteralPath (Join-Path $Root "clients\target\release\$Exe") -Destination (Join-Path $Stage "bin")
   & $HostPython -I (Join-Path $Root "scripts\ci\check_msi.py") imports (Join-Path $Stage "bin\$Exe")
   if ($LASTEXITCODE -ne 0) { throw "$Exe needs a Visual C++ runtime DLL (see above)" }
@@ -289,6 +289,28 @@ foreach ($Launcher in @("windolive.cmd", "windolive-brain.cmd", "bin\windolive-b
   [IO.File]::WriteAllText((Join-Path $Stage $Launcher), ($Text -replace "`r?`n", "`r`n"), [Text.Encoding]::ASCII)
 }
 Copy-Item -LiteralPath (Join-Path $Root "LICENSE") -Destination (Join-Path $Stage "LICENSE.txt")
+# The notices that code of others asks to ship with a program built from it.
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot "THIRD-PARTY-NOTICES.txt") -Destination $Stage
+# The browser extension (to load by hand until it is in the store) and the
+# file that tells Chrome and Edge which program it may start: the bridge in
+# bin\, and only for that extension. Windolive.wxs registers the file.
+$Browser = Join-Path $Stage "browser"
+New-Item -ItemType Directory -Force -Path (Join-Path $Browser "extension") | Out-Null
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot "com.windolive.page.json") -Destination $Browser
+foreach ($f in @("background.js", "page.js")) {
+  Copy-Item -LiteralPath (Join-Path $Root "clients\chrome-extension\$f") -Destination (Join-Path $Browser "extension")
+}
+# Loaded from a folder, an extension's id comes from the folder's path unless
+# its manifest carries a public key. The installed copy gets the key of
+# id.pub.pem, so its id is the one the bridge lets in on every computer. (The
+# copy for the store carries none: the store gives its own.)
+$ExtPem = Get-Content -LiteralPath (Join-Path $Root "clients\chrome-extension\id.pub.pem")
+$ExtKey = -join ($ExtPem | Where-Object { -not $_.StartsWith("-----") } | ForEach-Object { $_.Trim() })
+$ExtManifest = Get-Content -LiteralPath (Join-Path $Root "clients\chrome-extension\manifest.json") -Raw
+$Marker = '"manifest_version": 3,'
+if (-not $ExtManifest.Contains($Marker)) { throw "the extension's manifest.json has no line to put the key after" }
+$ExtManifest = $ExtManifest.Replace($Marker, "$Marker`n  `"key`": `"$ExtKey`",")
+[IO.File]::WriteAllText((Join-Path $Browser "extension\manifest.json"), $ExtManifest, (New-Object Text.UTF8Encoding $false))
 # The installer's license page needs RTF: the LICENSE text, escaped, one
 # paragraph per line.
 $LicenseText = [IO.File]::ReadAllText((Join-Path $Root "LICENSE"))

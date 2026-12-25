@@ -76,6 +76,7 @@ class LiveEvent:
     audio: bytes = b""
     active: bool = False
     usage: Usage | None = None
+    late: bool = False  # transcript_in, final: words told before, whole now that the reply to them ended
 
 
 class LiveBackend(Protocol):

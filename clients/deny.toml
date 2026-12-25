@@ -29,6 +29,8 @@ allow = [
   "Apache-2.0",
   "Unicode-3.0",
   "Unlicense",
+  # Permissive (FSF free, OSI approved); sonora, WebRTC's echo canceller.
+  "BSD-3-Clause",
   # Independent JPEG Group License, permissive (FSF free); jpeg-encoder, Linux client.
   "IJG",
 ]

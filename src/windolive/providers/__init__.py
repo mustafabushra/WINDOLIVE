@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import importlib
 import inspect
 from typing import Any
@@ -59,7 +61,10 @@ def get_provider(spec: str, config: Config | None = None) -> Provider:
     if spec == config.provider and (backups := fallbacks_for(spec, config.provider_fallbacks)):
         from .fallback import FallbackProvider
 
-        return FallbackProvider(spec, backups, lambda s: _single(s, config))
+        # Kept beside the other things the app remembers, and only when it
+        # may remember (`memory`): tests and one-off runs leave no file.
+        rests = Path(config.data_dir) / "model-rest.json" if config.memory and config.data_dir.strip() else None
+        return FallbackProvider(spec, backups, lambda s: _single(s, config), rest_file=rests)
     return _single(spec, config)
 
 

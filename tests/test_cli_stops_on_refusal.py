@@ -105,11 +105,22 @@ def approved_type_line_with_a_key_after_the_prompt(keycode, delay_s, pace_s=0.03
         # "y" while the prompt is still open.
         holder["monitor"].handle("key_down", 16, tagged=False)
         await asyncio.sleep(0.005)
-        # The key is pressed delay_s from now. The timer thread may run late on
-        # a slow machine, so the event carries its intended press time, as the
-        # monitor stamps a real key when the OS delivers it.
-        pressed = time.monotonic() + delay_s
-        timer = threading.Timer(delay_s, holder["monitor"].handle, ("key_down", keycode, False, pressed))
+        # The key is pressed delay_s after the brain noted that the prompt
+        # closed. Counted from here instead, a machine that needed 10 ms to
+        # get there (one 15.6 ms clock step on Windows) had the key pressed
+        # while the prompt was still open. The thread may run late, so the
+        # event carries its press time, as the monitor stamps a real key when
+        # the OS delivers it.
+        opened = brain._answered_t
+
+        def press():
+            while brain._answered_t == opened:
+                time.sleep(0.001)
+            pressed = brain._answered_t + delay_s
+            time.sleep(max(0.0, pressed - time.monotonic()))
+            holder["monitor"].handle("key_down", keycode, False, pressed)
+
+        timer = threading.Thread(target=press, daemon=True)
         timers.append(timer)
         timer.start()
         return True
@@ -127,7 +138,7 @@ def approved_type_line_with_a_key_after_the_prompt(keycode, delay_s, pace_s=0.03
         result, _ = run_with_the_cli_monitor(brain, "fill the field", lambda m: holder.update(monitor=m))
     finally:
         for timer in timers:
-            timer.join()
+            timer.join(10)
     return brain, backend, result
 
 

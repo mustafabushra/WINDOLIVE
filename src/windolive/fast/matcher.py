@@ -30,6 +30,7 @@ from functools import lru_cache
 from urllib.parse import quote, quote_plus
 
 from . import catalog
+from .buttons import PRESS
 from .text import fold, is_arabic, near, stem
 
 MIN_SCORE = 0.6
@@ -93,7 +94,7 @@ class Words:
                 while b < len(self.text) and not self.text[b].isspace() and self.text[b] not in ".,!?؟،؛:":
                     b += 1  # signs right after the last word ("c++")
                 out.append(self.text[a:b])
-        return "".join(out).strip()
+        return without_open_mark("".join(out).strip())
 
     def __len__(self) -> int:
         return len(self.folded)
@@ -103,6 +104,23 @@ _DIACRITICS = re.compile(r"[\u0610-\u061a\u064b-\u065f\u0670\u06d6-\u06ed\u0640]
 _APOSTROPHE = re.compile(r"(?<=\w)['’](?=\w)")
 _PLUS_PLUS = re.compile(r"(?i)\b(notepad|نوت ?باد|مفكر[ةه])\s*\+\+")
 _WORD = re.compile(r"[^\W_]+")
+
+
+# A closing quotation mark, and the one that opens it.
+_MARKS = {"»": "«", "”": "“", "’": "‘", '"': '"', "'": "'"}
+
+
+def without_open_mark(said: str) -> str:
+    """`said` without a closing mark whose opening one was left outside: a
+    name cut out of "باسم «تجربة»" starts at its first letter. A pair inside
+    the name stays ("خطة «العمل»")."""
+    while said and (first := _MARKS.get(said[-1])) is not None:
+        body = said[:-1]
+        paired = body.count(first) % 2 if first == said[-1] else body.count(first) > body.count(said[-1])
+        if paired:
+            break
+        said = body.rstrip()
+    return said
 
 
 def split(text: str) -> Words:
@@ -122,6 +140,11 @@ def split(text: str) -> Words:
 def _polite_phrases() -> tuple[tuple[str, ...], ...]:
     phrases = {tuple(split(p).folded) for p in catalog.POLITE_PHRASES}
     return tuple(sorted(phrases, key=len, reverse=True))
+
+
+@lru_cache(maxsize=1)
+def _again_phrases() -> tuple[tuple[str, ...], ...]:
+    return tuple(tuple(split(p).folded) for p in catalog.AGAIN_PHRASES)
 
 
 def _drop_phrases(w: Words, phrases) -> Words:
@@ -152,6 +175,7 @@ _NOUNS = {
         "وطي": "خفض تخفيض",
         "شغل": "تشغيل",
         "وقف": "ايقاف",
+        "اضبط": "ضبط تعديل",
         "اكتم": "كتم",
         "اظهر": "اظهار عرض",
         "اخفي": "اخفاء",
@@ -159,6 +183,10 @@ _NOUNS = {
         "خذ": "اخذ التقاط",
         "رتب": "ترتيب فرز",
         "انشئ": "انشاء",
+        "سجل": "تسجيل",
+        "انقل": "نقل",
+        "انسخ": "نسخ",
+        "احفظ": "حفظ",
     }.items()
     for noun in nouns.split()
 }
@@ -189,11 +217,18 @@ def _plain_verbs(w: Words) -> Words:
 def clean(text: str) -> Words:
     """The request without politeness and wake words."""
     w = _plain_verbs(_drop_phrases(split(text), _polite_phrases()))
-    return w.drop(lambda f: f not in catalog.POLITE_WORDS)
+    w = w.drop(lambda f: f not in catalog.POLITE_WORDS)
+    for again in _again_phrases():
+        n = len(w) - len(again)
+        if n >= 2 and tuple(w.folded[n:]) == again:
+            return Words(w.folded[:n], w.written[:n], w.spans[:n], w.text)
+    return w
 
 
 def _second_job(word: str) -> bool:
-    """ "وافتح", "وابحث", "وارسله": a second job joined with و."""
+    """ "وافتح", "وابحث", "وارسله", "وقل": a second job joined with و."""
+    if word[:1] == "و" and word[1:] in catalog.TELL:
+        return True
     if len(word) < 4 or not word.startswith("و"):
         return False
     rest = word[1:]
@@ -208,7 +243,10 @@ def _polite_question(raw: str) -> bool:
     with a question mark, and it is a request all the same. The rest must
     still be one exact command, so a real question stays one."""
     body = raw.strip()
-    first = split(body).folded[:2]
+    words = split(body).folded
+    while words and words[0] in catalog.POLITE_WORDS | {fold("الحين"), fold("طيب")} and words[0] not in _ASKS:
+        words = words[1:]  # "الحين ممكن تسجل الشاشة؟"
+    first = words[:2]
     asks = bool(first) and (first[0] in _ASKS or first in (["can", "you"], ["could", "you"], ["would", "you"]))
     return asks and not any(q in body.rstrip("?؟ ") for q in "?؟")
 
@@ -416,6 +454,37 @@ def match_action(words: tuple[str, ...], app_is_browser: bool) -> tuple[Match | 
     return Match("action", action.id, action.label, action.lines, action.scroll, round(best, 3)), "ok"
 
 
+# Said on top of a command without changing it: "أظهر سطح المكتب كامل".
+_WHOLE = frozenset(fold(w) for w in "كامل كامله كله كلها بالكامل تماما completely whole entire".split())
+NEAR_WORDS = 5  # a longer request says more than one short command
+
+
+def nearest(text: str, app_is_browser: bool) -> catalog.Action | None:
+    """The one built-in command a short request may mean although it is not
+    said clearly enough to run: for a question ("do you mean ...?"), never to
+    be run without a yes. Every word but one has to belong to the command,
+    with at least two of its own; None when two commands are as near."""
+    words = tuple(w for w in _example_words(text) if w not in _WHOLE)
+    if PRESS & set(clean(text).folded[:1]):
+        return None  # a button on the screen, by its name
+    if guarded(text, clean(text)) or not 2 <= len(words) <= NEAR_WORDS:
+        return None
+    prepared, known = _prepared()
+    scored = []
+    for p in prepared:
+        if p.action.browser_only and not app_is_browser:
+            continue
+        mine = [w for w in words if _in_vocab(w, p, known)]
+        own = {w for w in mine if w in p.keys}
+        if len(mine) < len(words) - 1 or len(own) < 2 or words[0] not in mine:
+            continue  # a first word it does not know is another job ("رتب سطح المكتب")
+        scored.append((max(_score(words, e, known) for e in p.examples), len(own), p.action))
+    scored.sort(key=lambda s: (-s[0], -s[1]))
+    if not scored or scored[0][0] < 0.5 or len(scored) > 1 and scored[1][:2] == scored[0][:2]:
+        return None
+    return scored[0][2]
+
+
 # ------------------------------------------------------------------- open
 
 
@@ -429,8 +498,8 @@ def _bare(words: list[str]) -> list[str]:
     words = ["مجلد" if stem(w) == "فولدر" else w for w in words]
     while words and words[0] in catalog.OPEN_LINKS:
         words = words[1:]
-    if len(words) > 1 and stem(words[0]) == "متصفح" and stem(words[1]) in ("كروم", "ايدج", "فايرفوكس"):
-        words = words[1:]  # "متصفح كروم"
+    if len(words) > 1 and stem(words[0]) == "متصفح" and stem(words[-1]) in ("كروم", "ايدج", "فايرفوكس"):
+        words = words[1:]  # "متصفح كروم", "متصفح جوجل كروم"
     return words
 
 
@@ -553,6 +622,23 @@ def _site_at(folded: list[str], i: int) -> tuple[catalog.Site | None, int]:
     return None, 0
 
 
+NAMES_PROFILE = "a search that names the browser profile or tool to use"
+_SEARCH_WITH = frozenset(fold(x) for x in "بروفايل البروفايل profile باستخدام using حساب بحساب account".split())
+_SEARCH_THEN = frozenset(
+    fold(x)
+    for x in (
+        "شوف شوفي شوفلي قارن قارني اختر اختار اختاري قل قول قولي قلي عطني اعطني اعطيني احجز احجزي اشتر اشتري"
+        " لخص لخصي افتح افتحي ادخل اضغط اقرا اقرأ رتب جب جيب هات ارسل"
+        " see check compare pick choose tell give book buy summarize open click read find send"
+    ).split()
+)
+
+
+def names_profile(said) -> bool:
+    """Do the words to search for name the profile or tool to search with?"""
+    return any(x.removeprefix("ال") in _SEARCH_WITH or x in _SEARCH_WITH for x in said)
+
+
 def match_search(w: Words) -> tuple[Match | None, str]:
     folded = list(w.folded)
     if not folded or folded[0] not in catalog.SEARCH_VERBS:
@@ -583,6 +669,17 @@ def match_search(w: Words) -> tuple[Match | None, str]:
         return None, "a search in the user's own files or mail"
     if len(query) > MAX_QUERY_CHARS:
         return None, "query too long"
+    said = folded[i:end]
+    # "... باستخدام بروفايل كروم الخاص بسامي": where to search is part of the
+    # request, and a search engine is not told it as words to look for.
+    if names_profile(said):
+        return None, NAMES_PROFILE
+    # "... وشوف أرخص تذكرة": the second half needs the page read (0.9.11
+    # searched for the whole sentence and called it done).
+    for k, x in enumerate(said[1:], 1):
+        then = x[1:] if x.startswith("و") and len(x) > 2 else (x if said[k - 1] in ("و", "and", "then") else "")
+        if then and (then in _SEARCH_THEN or stem(then) in _SEARCH_THEN):
+            return None, "a search and then a job on its results"
     named = site is not None
     site = site or catalog.DEFAULT_SITE
     q = quote(query, safe="") if site.url.endswith("/") else quote_plus(query)

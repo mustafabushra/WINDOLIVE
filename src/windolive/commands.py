@@ -14,6 +14,9 @@ One command per line; a line is executed as soon as its newline arrives.
     window minimize "Downloads"       (minimize, maximize, restore, front,
                                        close, left or right; no name is the
                                        window in front; the client finds it)
+    email "NAME" "SUBJECT" "BODY"     (Windows planner only: the app fills in
+                                       the address and opens Gmail's compose
+                                       page; the client never sees this line)
     copy X Y W H        (copy that part of the screenshot to the clipboard as
                          an image; the brain crops the frame, the client only
                          puts the picture on the clipboard)
@@ -67,11 +70,17 @@ VERBS = {
     "focus",
     "open",
     "window",
+    "email",
     "ink",
     "copy",
 } | INK_VERBS
 # Key names every client knows as written (clients/windows/src/keys.rs NAMED).
 CLIENT_KEYS = KEY_CODES.keys() | MEDIA_KEYS | {"win", "ctrl", "alt", "enter", "esc", "backspace"}
+# Lines of a planner that was given the list of fixed commands (fast/catalog.py
+# `menu`): `command ID` says that the request is that one, `suggest ID` that it
+# may be. The brain turns them into command lines or a question
+# (server/dispatch.py); no client ever gets them.
+MENU_VERBS = {"command", "suggest"}
 VERB_ALIASES = {
     "doubleclick": "double",
     "double_click": "double",
@@ -116,12 +125,24 @@ GUIDE_VERBS = {"say", "done", "note", "task", "wait", "inspect"} | SHOW_VERBS
 STRING_VERBS = {"type", "say", "done", "note", "point", "open"}
 # `window ACTION ["Name"]`: what the title bar buttons and Snap do.
 # desktop and restore_all are about every window and take no name; the sorts
-# are about an open folder.
+# are about an open folder. volume, mute and the brightness are the PC's own;
+# `volume` and `brightness` take a level (LEVEL) in place of a name.
 WINDOW_ACTIONS = (
     "minimize", "maximize", "restore", "front", "close", "left", "right",
     "desktop", "restore_all", "sort_date", "sort_name", "sort_size", "sort_type",
-    "undo_files", "brighter", "dimmer",
+    "undo_files", "brighter", "dimmer", "volume", "brightness", "mute", "unmute",
+    "move_files", "copy_files", "rename_file", "rename_back", "delete_files", "latest_file", "select_file", "empty_bin",
+    "record_start", "record_stop",
+    "hide_icons", "show_icons", "save_as", "teach", "lessons", "settings", "memory", "problems", "show_moved", "bluetooth_on", "bluetooth_off",
 )  # fmt: skip
+LEVEL_ACTIONS = ("volume", "brightness")
+# `window close "folder in front"`: the folder window in front. The client
+# refuses it (window_not_found) when what is in front is not a folder.
+FOLDER_IN_FRONT = "folder in front"
+FILE_ACTIONS = ("move_files", "copy_files")  # the selected files; the name is where they go
+# "50" | "+10" | "-10" | "up 80" (never lowers) | "down 20" (never raises) |
+# "back" (as it was before the last change)
+_LEVEL = re.compile(r"(?:[+-]|up |down )?(?:100|[0-9]{1,2})|back")
 _WINDOW_ALIASES = {
     "min": "minimize",
     "minimise": "minimize",
@@ -140,6 +161,17 @@ MIN_COPY_PX = 8  # copy X Y W H: smaller than this is a slip, not a picture
 MAX_TYPE_CHARS = 2_000
 MAX_POINT_CHARS = 200
 MAX_OPEN_CHARS = 200
+# A link is longer than a name: a search in Arabic takes six characters of
+# address for every letter (0.9.11: a search of eight words was refused as
+# "invalid command batch").
+MAX_LINK_CHARS = 2000
+LINK_STARTS = ("https://", "http://", "mailto:")
+
+
+def open_limit(text: str) -> int:
+    return MAX_LINK_CHARS if text.lower().startswith(LINK_STARTS) else MAX_OPEN_CHARS
+
+
 MAX_LABEL_CHARS = 120
 MAX_ELEMENT_ID = 100_000
 _ELEMENT = re.compile(r"#(\d{1,6})\b(.*)$", re.S)
@@ -407,22 +439,86 @@ def _window_line(verb_word: str, rest: str, raw: str, index: int) -> Parsed | No
         # A title with a path in it ("C:\new 1.txt - Notepad++") is written
         # as it is on the screen: its \n is two letters, never a line break.
         name = tail.strip()[1:-1].strip()
+    if action in LEVEL_ACTIONS:
+        name = re.sub(r"\s*(?:%|percent)$", "", name)
+        if not _LEVEL.fullmatch(name):
+            return Rejected(
+                raw=raw, reason=f'window {action} takes a level from 0 to 100: window {action} "50"', index=index
+            )
     if (tail and not name) or len(name) > MAX_OPEN_CHARS or (name and not name.isprintable()):
         return Rejected(
             raw=raw, reason=f"window {action} takes one quoted name (1-{MAX_OPEN_CHARS} chars)", index=index
+        )
+    if action in FILE_ACTIONS and not name:
+        return Rejected(raw=raw, reason=f'window {action} needs a folder: window {action} "Desktop"', index=index)
+    if action == "rename_file":
+        what, to, new = name.rpartition(" > ")
+        at, _, old = what.rpartition("/")
+        if not new.strip() or not (at.strip() and old.strip() if to else "/" not in new and ">" not in new):
+            return Rejected(
+                raw=raw,
+                reason='window rename_file needs a folder, a name and the new name: window rename_file "Desktop/Old > '
+                'New" ("Files/Old > New" when the folder was not said)',
+                index=index,
+            )
+    if action in ("delete_files", "latest_file", "select_file") and not all(
+        x.strip() for x in (name.rpartition("/")[0], name.rpartition("/")[2])
+    ):
+        what = "image" if action == "latest_file" else "Old report"
+        return Rejected(
+            raw=raw,
+            reason=f"window {action} needs a folder and {'a kind of file' if what == 'image' else 'a name'}: "
+            f'window {action} "Desktop/{what}" ("Files/{what}" when the folder was not said)',
+            index=index,
+        )
+    if action == "save_as" and not all(x.strip() for x in (name.partition("/")[0], name.partition("/")[2])):
+        return Rejected(
+            raw=raw, reason='window save_as needs a folder and a name: window save_as "Desktop/Report"', index=index
         )
     line = f"window {action}" + (f" {quote(name)}" if name else "")
     return Command("window", {"action": action, "text": name}, line, index, source=raw if raw != line else None)
 
 
+_EMAIL = re.compile(r'"(.*?)"\s+"(.*?)"\s+"(.*)"', re.S)
+
+
+def _email_line(verb_word: str, rest: str, raw: str, index: int) -> Parsed | None:
+    """`email "NAME" "SUBJECT" "BODY"`: a whole message, for the brain to turn
+    into the one link that opens it (server/dispatch.py). Quotes inside the
+    text are allowed: a model writes them as they are."""
+    if verb_word[0].isupper() and not rest.startswith('"'):
+        return None  # "Email the team about it" is prose
+    m = _EMAIL.fullmatch(rest)
+    if m is None:
+        return Rejected(
+            raw=raw,
+            reason='email needs three quoted texts in one line: email "NAME" "SUBJECT" "BODY" ("" for a part that is '
+            "not known, \\n for a line break)",
+            index=index,
+        )
+    name, subject, body = (_unquote(f'"{part}"') for part in m.groups())
+    if len(name) > MAX_OPEN_CHARS or len(subject) > MAX_OPEN_CHARS:
+        return Rejected(raw=raw, reason=f"email takes a name and a subject of 1-{MAX_OPEN_CHARS} chars", index=index)
+    if not (subject.strip() or body.strip()):
+        return Rejected(raw=raw, reason="email needs a subject or a text", index=index)
+    return Command("email", {"name": name.strip(), "subject": subject.strip(), "body": body.strip()}, raw, index)
+
+
 def parse_line(
-    line: str, *, width: int | None = None, height: int | None = None, index: int = 0, elements=None
+    line: str,
+    *,
+    width: int | None = None,
+    height: int | None = None,
+    index: int = 0,
+    elements=None,
+    menu: bool = False,
 ) -> Parsed | None:
     """Parse one line. Returns None for blank lines and prose.
 
     `elements`: the element table the model was shown this turn (anything
     with `.get(n) -> dict`, optionally `.table` for its id). Without it,
     element lines are rejected so the model falls back to coordinates.
+    `menu`: the model was given the fixed commands (MENU_VERBS).
     """
     s = _clean(line)
     if not s or s.startswith("#") or s.startswith("//"):
@@ -434,6 +530,8 @@ def parse_line(
     rest = m.group(2).strip()
     verb_raw = verb
     verb = VERB_ALIASES.get(verb, verb)
+    if menu and verb in MENU_VERBS and (word := re.fullmatch(r"[\"']?([a-z]+(?:_[a-z]+)*)[\"']?", rest)):
+        return Command(verb, {"id": word.group(1)}, s, index)
     if verb not in VERBS:
         return None
     # A capitalised prose sentence like "Move the mouse to..." has no numbers;
@@ -474,6 +572,8 @@ def parse_line(
 
     if verb == "window":
         return _window_line(verb_word, rest, raw, index)
+    if verb == "email":
+        return _email_line(verb_word, rest, raw, index)
 
     if verb in INK_VERBS:
         return draw.parse(verb, verb_word, rest, raw, index, in_bounds, (width, height), elements, Command)
@@ -494,8 +594,10 @@ def parse_line(
         if verb == "point" and not (text.strip() and len(text) <= MAX_POINT_CHARS and text.isprintable()):
             return bad(f"point needs one short instruction (1-{MAX_POINT_CHARS} printable chars)")
         if verb == "open":
-            if not (text.strip() and len(text) <= MAX_OPEN_CHARS and text.isprintable()):
-                return bad(f"open needs an app, folder or link (1-{MAX_OPEN_CHARS} printable chars)")
+            if not (text.strip() and len(text) <= open_limit(text) and text.isprintable()):
+                # The limit named is the link's only for a link that is too long.
+                most = open_limit(text) if len(text) > MAX_OPEN_CHARS and text.isprintable() else MAX_OPEN_CHARS
+                return bad(f"open needs an app, folder or link (1-{most} printable chars)")
             if error := link_error(text):
                 return bad(error)
         return Command(verb, {"text": text}, raw, index)
@@ -610,7 +712,7 @@ def parse_line(
                 return bad("task add needs text")
             return Command("task", {"op": "add", "text": text}, raw, index)
         if sub in {"activate", "done"}:
-            tid = tail.strip().strip('"')
+            tid = tail.strip().strip('"').removeprefix("#")
             if not re.fullmatch(r"[0-9]{1,18}", tid):
                 return bad(f"task {sub} needs a numeric ID")
             return Command("task", {"op": sub, "id": int(tid)}, raw, index)
@@ -708,6 +810,7 @@ class LineParser:
     prose: list[str] = field(default_factory=list)
     space: str = PIXELS
     elements: Any = None  # the element table shown to the model this turn
+    menu: bool = False  # the model was given the fixed commands
 
     def __post_init__(self) -> None:
         if self.space not in COORDINATE_SPACES:
@@ -740,11 +843,15 @@ class LineParser:
             line = rest
         if self.space == NORM1000:
             # Validate on the grid (0..1000 inclusive), then convert.
-            p = parse_line(line, width=GRID + 1, height=GRID + 1, index=self.count, elements=self.elements)
+            p = parse_line(
+                line, width=GRID + 1, height=GRID + 1, index=self.count, elements=self.elements, menu=self.menu
+            )
             if isinstance(p, Command):
                 p = grid_to_frame(p, self.width, self.height)
         else:
-            p = parse_line(line, width=self.width, height=self.height, index=self.count, elements=self.elements)
+            p = parse_line(
+                line, width=self.width, height=self.height, index=self.count, elements=self.elements, menu=self.menu
+            )
         if p is None:
             if stripped:
                 self.prose.append(stripped)

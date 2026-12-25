@@ -20,7 +20,7 @@ use std::time::Instant;
 
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DeleteObject, HFONT,
+    DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_RIGHT, DT_SINGLELINE, DT_TOP, DT_VCENTER, DeleteObject, HFONT,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
@@ -68,6 +68,8 @@ struct Model {
     at: Option<(i32, i32)>,
     shown: bool,
     started: Instant,
+    /// Requests wait their turn: the small second line (`bar::next_line`).
+    next: String,
 }
 
 static MODEL: Mutex<Option<Model>> = Mutex::new(None);
@@ -104,6 +106,7 @@ pub fn create(instance: HINSTANCE, main: HWND, at: Option<(i32, i32)>) -> Result
         at,
         shown: false,
         started: Instant::now(),
+        next: String::new(),
     });
     MAIN.store(main.0 as isize, Ordering::SeqCst);
     // SAFETY: window classes and windows of this thread.
@@ -210,6 +213,12 @@ pub fn phase() -> Phase {
 }
 
 /// Updates what the buttons depend on (from any thread).
+/// What waits its turn, as the bar's second line; "" when nothing does.
+pub fn next(line: &str) {
+    with(|m| m.next = line.to_string());
+    post(&BAR, WM_BAR_DRAW, 0, 0);
+}
+
 pub fn state(f: impl FnOnce(&mut bar::State)) {
     with(|m| f(&mut m.state));
     post(&BAR, WM_BAR_DRAW, 0, 0);
@@ -280,6 +289,7 @@ fn layout(h: HWND) -> bar::Layout {
 struct Fonts {
     word: HFONT,
     text: HFONT,
+    small: HFONT,
     icon: HFONT,
 }
 
@@ -289,6 +299,7 @@ impl Fonts {
         Fonts {
             word: ui::font(px(14.0), 600, "Segoe UI"),
             text: ui::font(px(15.0), 400, "Segoe UI"),
+            small: ui::font(px(12.5), 400, "Segoe UI"),
             icon: ui::icon_font(px(16.0)),
         }
     }
@@ -298,7 +309,7 @@ impl Drop for Fonts {
     fn drop(&mut self) {
         // SAFETY: fonts we made, no longer selected anywhere.
         unsafe {
-            for f in [self.word, self.text, self.icon] {
+            for f in [self.word, self.text, self.small, self.icon] {
                 let _ = DeleteObject(f.into());
             }
         }
@@ -351,6 +362,7 @@ fn frame(k: f32, l: &bar::Layout) -> Option<Canvas> {
         let fill = match button {
             Button::Mic if m.state.live && m.state.muted => color::BAD.with_alpha(if hover { 150 } else { 110 }),
             Button::Mic if m.state.live || m.state.recording => color::CYAN.with_alpha(if hover { 90 } else { 55 }),
+            Button::Mic if m.state.paused => m.phase.color().with_alpha(if hover { 110 } else { 70 }),
             Button::Voice if m.state.silent => color::ACCENT.with_alpha(if hover { 120 } else { 80 }),
             Button::Stop if on => color::BAD.with_alpha(if hover { 120 } else { 70 }),
             Button::End if hover => color::BAD.with_alpha(110),
@@ -385,7 +397,7 @@ fn frame(k: f32, l: &bar::Layout) -> Option<Canvas> {
     ui::text(
         dc,
         f.word,
-        &tr(m.phase.word()),
+        &tr(if super::film::on() { "Recording" } else { m.phase.word() }),
         word_rect,
         tint.mix(Rgba::rgb(255, 255, 255), 0.25),
         align | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
@@ -399,11 +411,34 @@ fn frame(k: f32, l: &bar::Layout) -> Option<Canvas> {
     } else {
         DT_LEFT
     };
+    // Teach mode: the last step, and under it how to finish.
+    // Otherwise, while requests wait their turn: the next one.
+    let under = match (m.state.teaching && m.hover.is_none(), m.state.paused) {
+        (false, _) if m.hover.is_none() && !m.next.is_empty() => Some(m.next.clone()),
+        (false, _) => None,
+        (true, false) => Some(tr("Finished? Press Esc twice.")),
+        (true, true) => Some(tr("I see nothing until you go on.")),
+    };
+    let mut at = rect(l.text);
+    if let Some(under) = under {
+        let mid = (at.top + at.bottom) / 2 + px(3.0) as i32;
+        let low = RECT { top: mid, ..at };
+        at.bottom = mid;
+        ui::text(
+            dc,
+            f.small,
+            &under,
+            low,
+            color::ON_DARK_MUTED,
+            align | DT_TOP | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+        at.top += px(8.0) as i32;
+    }
     ui::text(
         dc,
         f.text,
         &line,
-        rect(l.text),
+        at,
         line_color,
         line_align | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
     );

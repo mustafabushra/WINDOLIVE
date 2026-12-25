@@ -48,7 +48,7 @@
 
 Download **`Windolive-windows-x64.msi`** from the [latest release](https://github.com/mustafabushra/WINDOLIVE/releases/latest) and run it. It installs:
 
-- the **WINDOLIVE app** with its icon in the Start menu: it sits next to the clock, no console window
+- the **WINDOLIVE app** with a shortcut on the desktop and in the Start menu: it sits next to the clock, no console window. The installer opens it when it finishes
 - the WINDOLIVE brain with its own signed python.org Python (nothing else to install)
 - `windolive-windows`, the command line client, on your PATH
 
@@ -80,7 +80,7 @@ Build the MSI yourself with `pwsh clients\windows\packaging\build-msi.ps1` (pinn
 
 ## Quick start
 
-**1. Start WINDOLIVE** from the Start menu. The first time, its **Settings** window opens:
+**1. Start WINDOLIVE**: the installer opens it when it finishes, and later it is on the desktop and in the Start menu. The first time, its **Settings** window opens:
 
 - pick the AI company (Google Gemini, OpenAI, OpenRouter, Anthropic or DeepSeek), click **Get a key**, and paste it. No PowerShell, no `setx`. The key is kept encrypted for your Windows account on this PC.
 - pick the model (the recommended one is first; Gemini 4 Carbon for a Gemini key, Claude Sonnet 5.5 for an OpenRouter or Anthropic key)
@@ -165,7 +165,7 @@ Two parts talk over a local WebSocket (`ws://127.0.0.1:8765`):
 | **Brain** (`src/windolive`) | Python | Planner, decision model, safety gate, tasks, speech-to-text, MCP server |
 | **Client** (`clients/windows`) | Rust | Screen capture, UI Automation tree, input, Esc-twice hooks, consent |
 
-**Fast commands.** The jobs most people ask for (show the desktop, volume up or down, mute, a screenshot, open YouTube, WhatsApp, Settings or Downloads, search Google or YouTube, close or switch a window, copy and paste...) run at once, with no model call: the brain recognizes them on your PC in Arabic (Saudi, Gulf, Egyptian, Levantine, standard) and English, from a built-in phrase set (`src/windolive/fast`). A request that is not clearly one of them (two jobs, a question, a "don't", an app it does not know, a phrase two commands fit) goes to the planner as before. They run through the same safety gate and mode as any other step. With Memory on, a request the planner did with only open-and-shortcut steps becomes fast next time, and saying "لا، غلط" / "no, that's wrong" right after a fast command sends that request to the planner from then on. Check a phrase with `windolive fast test "ورني سطح المكتب"`; `windolive fast list` and `windolive fast forget` show and clear what it learned.
+**Fast commands.** The jobs most people ask for (show the desktop, volume up or down or to an exact level ("خلي الصوت 50"), mute, a screenshot, open YouTube, WhatsApp, Settings or Downloads, search Google or YouTube, close or switch a window, copy and paste...) run at once, with no model call: the brain recognizes them on your PC in Arabic (Saudi, Gulf, Egyptian, Levantine, standard) and English, from a built-in phrase set (`src/windolive/fast`). A request that is not clearly one of them (two jobs, a question, a "don't", an app it does not know, a phrase two commands fit) goes to the planner as before. They run through the same safety gate and mode as any other step. With Memory on, a request the planner did with only open-and-shortcut steps becomes fast next time, and saying "لا، غلط" / "no, that's wrong" right after a fast command sends that request to the planner from then on. Check a phrase with `windolive fast test "ورني سطح المكتب"`; `windolive fast list` and `windolive fast forget` show and clear what it learned.
 
 **It does what you said, by name.**
 
@@ -173,13 +173,26 @@ Two parts talk over a local WebSocket (`ws://127.0.0.1:8765`):
 - **Several jobs in one sentence** ("ارفع الصوت وافتح التنزيلات ورتبها بالتاريخ") run in order, and **"صغّرها" / "minimize it"** is about the window of the last command, also in your next request.
 - **When several things fit, it asks.** "Open the browser" with several Chrome profiles asks which one, by their names. Answer "دايم الشغل" / "always Work" and it stops asking; "اسألني عن البروفايل كل مرة" brings the question back.
 - **Teach it in one sentence:** "إذا قلت الشغل افتح كروم وجيميل" / "when I say work open Chrome and Gmail".
-- **"تراجع" / "undo"** right after a command takes it back where Windows can.
+- **Teach it by showing:** say "watch me do the weekly report", do it once, and press Esc twice. The bar says *Learning* and the app only watches. **Pause** on the bar stops the watching until you go on, the button beside it forgets the last step, and the bar shows the step it saw last. It reads the steps back, and once you save them, asking for "the weekly report" does it without a model. Passwords are never kept.
+- **My lessons:** say "show my lessons" or right-click the icon. A card for each thing you taught, with buttons to run it, edit it step by step, rename it or delete it.
+- **Files by name, in any folder of yours:** "move the file budget to the folder Trip", "open the folder Trip", then "where is it?". **Bluetooth:** "turn on bluetooth". **Windows:** "minimize all windows except Chrome".
+- **Files, the Recycle Bin and recording** are done by Windows itself: "ضع الملف على سطح المكتب" moves the selected file and checks that it arrived (never replacing another), "فرغ سلة المحذوفات" asks once, "سجل الشاشة" and "وقف التسجيل" record the whole screen (no sound) into your Videos folder, and "سجل الشاشة 10 ثواني" stops by itself. It says it recorded only when the video is there.
+- **"وش تعلمت مني؟" / "what did you learn?"** lists what it learned, and "انسى أمر الشغل" / "forget the phrase work" removes it.
+- **"تراجع" / "undo"** takes the last command back, and said again the one before it (twenty steps). Each command records whether Windows can take it back and how; what cannot be reversed (a deleted file, an emptied bin) is said plainly, never promised.
+- **Requests wait their turn.** Say the next thing while a job runs: it waits, the bar shows "next: …" with the count, and they run in order (eight in hand at most). "وقف" / "stop" ends the job and empties the queue, and the app says "stopped" only when the Windows side confirmed it. The volume and the brightness are set at once, beside the job.
+- **"بعد دقيقتين" / "in two minutes"** is a real timer: "شغل البلوتوث وبعد دقيقتين قفله" turns it on now and off two minutes later.
+- **My memory:** "لما أقول المتصفح أقصد فايرفوكس" / "when I say browser I mean Firefox". Your words win over the built-in names, always, and run without a model. The page "My memory" (Settings, More) shows every entry with edit and delete.
+- **Recent problems** (Settings, More): what you asked, what failed and why, for the last five runs, in plain words, with a Copy button. The technical file is one click behind it.
 - **"ورني الأرقام" / "show numbers"** puts a number on every button of the app in front; "اضغط 5" / "press 5" presses that one. The button is read again first, and Send or Delete still asks.
 - **"وين أضغط؟" / "where do I click?"** is answered on the screen: a circle, an arrow or a box drawn over the place, for you to click. Nothing is clicked for you, and the drawing never gets in the way of the mouse.
-- **"ما فهمني" on the control bar** keeps the request it got wrong, on this PC only. Right-click the icon to copy the list or delete it.
+- **"ما فهمني" on the control bar** keeps the request it got wrong, on this PC only. Right-click the icon to copy those requests, to paste to support yourself, or to delete them. Nothing is sent.
 - **How accurate?** `python tests/command_accuracy.py` runs about 600 everyday phrases (Saudi, Egyptian, Levantine, standard Arabic, English) and prints how many ran the right command and how many ran a wrong one. CI runs it on every change.
 
 The brain proves it is the one the client started (an HMAC handshake with a fresh token), so another program cannot pose as it.
+
+**Pictures of the whole structure**, from the outside down to the code: [docs/architecture](docs/architecture/README.md).
+
+[![Level 2: the main parts](docs/architecture/2-containers-en.png)](docs/architecture/README.md)
 
 ## Use any model
 
@@ -207,7 +220,7 @@ drag X1 Y1 X2 Y2    scroll X Y DX DY                        type "text"
 press KEY[+KEY]     hold KEY | release KEY                  wait MS
 press #N            type #N "text"      focus #N             (UI Automation element N)
 open "Notepad"      say "short reply"   done "summary"
-window minimize "Downloads"   (maximize, restore, close, front, left, right, sort_date...)   window desktop   window brighter   window dimmer
+window minimize "Downloads"   (maximize, restore, close, front, left, right, sort_date...)   window desktop   window brighter   window dimmer   window move_files "Desktop"   window empty_bin   window record_start   window hide_icons   window save_as "Desktop/Report"
 point X Y ["label"] circle X Y R  arrow X1 Y1 X2 Y2  highlight X Y W H   (Guide mode)
 ```
 
@@ -282,6 +295,18 @@ On Windows, the [CI workflow](.github/workflows/ci.yml) also runs the client end
 - [x] Speech-to-text on your own PC for push to talk (Whisper, when your key has no speech of its own)
 - [x] Commands by name: installed apps, windows, follow-ups, several jobs at once, asking when several things fit, and an accuracy figure for every version (0.9.7)
 - [x] Says which part of a request did not happen and why, points at what it is about to change, and comes back by itself when the live connection drops (0.9.8)
+- [x] Sets the volume and a laptop's brightness to the exact level you say, and reads it back (0.9.9)
+- [x] Never calls a step done that nobody saw; saves a document by name, hides the desktop icons and searches the Microsoft Store in one line; finds, opens and fills your own folders by name, and records the screen itself (0.9.10)
+- [x] A queue for requests, a stop the Windows side confirms, undo with a record per command, timers, "My memory", "Recent problems", and the owner's real requests as tests with every version (0.9.11)
+- [x] 0.9.12: the owner's 0.9.11 test: the report button no longer blocks a direct command, Win+D is not repeated, long search links, new direct commands (all windows, close Start, timed recording, a new message that is never sent), recipes kept after two identical successes
+- [x] 0.9.13: the owner's 0.9.12 test: delete by name to the Recycle Bin (asked once, checked), a filled-in Gmail compose page that is never sent, no "done" before the result, 250 page controls with fields first, a moved control found by its name, a typed value read back, a question instead of a repeated step
+- [x] 0.9.14: the owner's 0.9.13 test: "done" only where something checked the result (typed text read back, a copy checked against the clipboard, otherwise "I could not check"), an email address is never written from hearing and people are kept by name, a note typed and saved by name without a model, a memory that learns from the same answer twice and from "no, I meant ...", every step of every request on the "Recent problems" page with an undo button, and what was done and what was not when a job stops half way
+- [x] 0.9.15: the root fix after the owner's 0.9.14 test, in six parts: one record per request that the code owns; the screen recording's state from the Windows client with every result; one way to ask "which one?" (the code asks, the answer runs in code); general rules for a model's lines read from that record (no delete of a name nobody said, no repeat of a delete or move that worked); the person's own words are run when the voice answered and sent nothing; the log of the last runs is kept and a data file that could not be read is copied before it is written over
+- [x] 0.9.16: a browser extension for Chrome and Edge reads the page from inside (fields and buttons by name, filled the way typing does and checked), through a small bridge on the same computer; without it, or whenever the page cannot be matched for sure, pages are read as before
+- [x] 0.9.17: typed text goes over in one paste and is read back (the clipboard is put back, and the text stays out of clipboard history); Save as writes the name into the dialog's own field and checks it, so a note is saved into the folder asked for; keys sent with an `open` wait for that program's window; Return on the page of Notepad, Word or WordPad is not asked about; a search with a browser profile runs once; "do a search" with nothing named looks at the screen first
+- [x] 0.9.18: one record per request that every entry goes through: "done" is said only when the PC showed it, else "I could not confirm it"; the same command in other words runs once; a failed request is tried twice at most; a job cut off half way says what was done; "write" opens a new page and a follow-up stays on the same one; one question for "clear it and write"; a request that is not clear gets one short question; numbers are checked against the page's text
+- [x] 0.9.19: the live voice plays without breaks while its words are checked ahead of it; the microphone opens with the shortcut while the conversation connects, and what is said meanwhile is kept on the PC (30 s at most) and sent first; a short request becomes a whole email, reply, summary, report or translation, checked against your own words, and you send it; you can break in at an ordinary level while it talks; a command is understood in any wording and asked about when unsure; a job ends as done only for what you asked; a slow program no longer holds the app; long jobs go on while they get somewhere
+- [x] 0.9.20: the app's own "talking to me?" takes the answer the voice sends and no longer comes for clear requests; a long text goes into a slow program at the pace it is read, and one it did not take is said so; a box that holds other text is cleared before writing; a video's full screen is its player's button; "done" with no step is sent back
 - [x] Reliability pass: input that Windows refuses, per-message window checks, password fields painted out of screenshots, lost hooks, stop on Quit and Ctrl+C
 - [ ] Code-signed MSI (applying to [SignPath Foundation](https://signpath.org) for free open-source signing) and `winget install windolive`
 - [ ] Multi-monitor sessions that follow the app across screens
@@ -304,8 +329,11 @@ Ideas and pull requests are welcome. If WINDOLIVE is useful to you, a ⭐ helps 
 - **يفهم الكلام المتتابع:** "افتح التنزيلات" وبعدها "صغّرها"، أو كل شي في جملة وحدة: "ارفع الصوت وافتح التنزيلات ورتبها بالتاريخ".
 - **يسألك إذا فيه أكثر من خيار:** لو عندك أكثر من بروفايل في كروم يسألك أي واحد. قل "دايم الشغل" وما يسألك مرة ثانية.
 - **تعلّمه بجملة:** "إذا قلت الشغل افتح كروم وجيميل".
+- **تعلّمه بالمشاهدة:** قل "بعلمك كيف أسوي التقرير"، وسوّها قدامه مرة، واضغط Esc مرتين. الشريط يكتب "أتعلم" وهو يشوف بس. يقرأ لك الخطوات، وبعد ما تحفظها اطلبها باسمها ويسويها مباشرة. كلمات السر ما تنحفظ.
+- **الملفات بالاسم وفي أي مجلد سويته:** "انقل ملف الميزانية إلى مجلد الرحلة"، "افتح مجلد الرحلة"، وبعدها "وينه؟". **تسجيل الشاشة:** "سجل الشاشة 10 ثواني". **"وش تعلمت مني؟"** يعدد لك اللي تعلمه، و"انسى أمر الشغل" يحذفه. **البلوتوث:** "شغل البلوتوث". **النوافذ:** "صغر كل النوافذ إلا كروم".
 - **"ورني الأرقام"** تحط رقم على كل زر في البرنامج اللي قدامك، وتقول **"اضغط 5"** فيضغطه.
 - **"وين أضغط؟"** يرسم لك دائرة أو سهم على المكان في شاشتك.
+- **"دروسي":** قل "وريني دروسي" أو افتحها من الأيقونة. كل درس علمته له بطاقة بأزرارها: شغّل، عدّل خطوة خطوة، غيّر الاسم، احذف. وأنت تعلّمه تقدر تضغط "وقفة" أو "امسح آخر خطوة" من الشريط.
 - **"تراجع"** ترجّع آخر أمر، وزر **"ما فهمني"** في الشريط يحفظ الأمر اللي غلط فيه على جهازك بس، وتقدر تنسخه أو تحذفه.
 - ما يفتح أبداً موجّه الأوامر أو PowerShell، حتى لو سمع الاسم غلط.
 - ما يوقف يسألك كل خطوة: يسأل بس قبل الأشياء الخطيرة (الإرسال والحذف والدفع).
@@ -316,13 +344,15 @@ Ideas and pull requests are welcome. If WINDOLIVE is useful to you, a ⭐ helps 
 - خانات كلمات السر ما يقرأها أبداً، ويغطيها بلون رمادي في صور الشاشة قبل ما تطلع من جهازك.
 - **حدود لازم تعرفها:** ما يقدر يكتب في نافذة شغّالة كمسؤول (Administrator) ولا في نافذة UAC، وممكن Esc ما يوصله وهي قدام. تغطية كلمات السر في الصور تشمل الخانات اللي يعلن عنها البرنامج لويندوز، مو كل خانة يرسمها البرنامج بنفسه.
 
+**كيف مبني؟** مخططات البرنامج كاملة بالعربي، من برا لين الكود: [docs/architecture](docs/architecture/README.md#المعمارية).
+
 التثبيت: نزّل ملف `Windolive-windows-x64.msi` من صفحة [الإصدارات](https://github.com/mustafabushra/WINDOLIVE/releases/latest) وشغّله.
 
 إذا طلعت لك رسالة **"Windows protected your PC"** أو **"Unknown publisher"** فهذا طبيعي: البرنامج جديد وما عليه توقيع رقمي للحين، وويندوز يطلّع هالرسالة لأي برنامج جديد بدون توقيع. اضغط **More info** ثم **Run anyway**. الملف ينبني تلقائياً على GitHub من الكود اللي في هذا المستودع، وتقدر تتأكد منه بمقارنة ناتج `Get-FileHash` بالقيمة اللي في ملف `SHA256SUMS` في نفس الإصدار.
 
 بعد التثبيت:
 
-1. شغّل **WINDOLIVE** من قائمة ابدأ. أول مرة تفتح لك نافذة **الإعدادات**: اختر الشركة (مثلاً Google Gemini) واضغط **Get a key** وانسخ المفتاح والصقه، بدون PowerShell. المفتاح ينحفظ مشفّر على جهازك.
+1. **WINDOLIVE** يفتح لحاله أول ما يخلص التثبيت، وبعدها تلقاه على سطح المكتب وفي قائمة ابدأ. أول مرة تفتح لك نافذة **الإعدادات**: اختر الشركة (مثلاً Google Gemini) واضغط **Get a key** وانسخ المفتاح والصقه، بدون PowerShell. المفتاح ينحفظ مشفّر على جهازك.
    - **الضغط مع الكلام (Push to talk) يشتغل مع أي مفتاح:** لو عندك مفتاح Claude أو OpenRouter بس، يحوّل صوتك لنص على جهازك نفسه (Whisper، حوالي 250 ميجا ينزل مرة وحدة أول ما تتكلم، وتقدر تكتب لين يخلص). **المحادثة الحيّة اللي يرد عليك فيها بصوت تحتاج مفتاح Gemini (مجاني) أو OpenAI.** أضف مفتاح Gemini مع مفتاح Claude، وClaude يكمّل الشغل.
 2. أيقونته تطلع جنب الساعة. إذا ما شفتها اضغط السهم **^**.
 3. اضغط **Ctrl+Space** مرة وتكلّم، واضغطه مرة ثانية لما تخلص. (لو تبي الطريقة القديمة: اختر Push to talk في الإعدادات، واضغط مع الاستمرار وتكلّم.) أو اضغط على الأيقونة واكتب طلبك. **Esc مرتين** يوقف كل شي.

@@ -23,6 +23,7 @@ from pathlib import Path
 from websockets.asyncio.server import serve as listen
 from websockets.exceptions import ConnectionClosed, InvalidMessage, InvalidUpgrade
 
+from .broker import Broker
 from .dispatch import DryRunOnly, MissingKey
 from .session import Session
 
@@ -106,6 +107,9 @@ class Hub:
         # one of the app's sessions to its next: each typed or push-to-talk
         # request is a connection of its own.
         self._short: dict | None = None
+        # The one door (server/broker.py): one for the app's sessions, so a
+        # request typed in one of them is known in the next.
+        self.broker = Broker()
         self._nonces = set()  # owner nonces already used: a proof is good once
         self._control_tasks: set[asyncio.Task] = set()  # control requests in flight
 
@@ -153,6 +157,8 @@ class Hub:
                 return
             s.owner = proof is not None
             s.owner_proof = proof
+            if s.owner:
+                s.broker = self.broker
             await s.create(first["data"])
             if s.owner:
                 s.take_over(self._short)
@@ -203,7 +209,15 @@ class Hub:
                     presented = req.pop("token", None) if isinstance(req, dict) else None
                     if not isinstance(presented, str) or not hmac.compare_digest(presented, token):
                         raise ValueError("unauthorized")
-                if not self.sessions:
+                if isinstance(req, dict) and req.get("op") == "entry":
+                    # Settings changed, a lesson being shown or saved, a
+                    # request marked "it got me wrong": the app keeps these
+                    # by itself, and the door only knows that they happened.
+                    self.broker.entry(req.get("kind"))
+                    result = {"value": True}
+                elif self.broker.teaching and isinstance(req, dict) and req.get("op") in ("run_task", "act"):
+                    raise ValueError("busy: the user is showing Windolive a job; try again when they are done")
+                elif not self.sessions:
                     result = {"offline": True}
                 elif len(self.sessions) > 1:
                     raise ValueError("connect only one app for MCP control")

@@ -36,6 +36,13 @@ def _folded(words) -> frozenset[str]:
 # ----------------------------------------------------------------- words
 
 
+# "Again" at the end of a command of two words or more is the same command
+# ("أظهر الأيقونات من جديد": 0.9.16 on a laptop, it went to the model and ran
+# twice). After one word it is kept: "ابدأ من جديد" is "start over", not
+# the Start menu.
+AGAIN_PHRASES = ("من جديد", "مره ثانيه", "مره اخرى", "كمان مره", "once more")
+
+
 # Politeness, wake words and "can you": dropped before matching. Phrases of
 # several words are dropped first (as a run of words), then single words.
 POLITE_PHRASES = (
@@ -96,6 +103,7 @@ POLITE_WORDS = _folded(
         "ويندولايف",
         "ويندو",
         "الحين",
+        "الان",
         "دحين",
         "دلوقتي",
         "دلوقت",
@@ -109,6 +117,8 @@ POLITE_WORDS = _folded(
         "بسرعه",
         "بسرعة",
         "سريع",
+        "بالضبط",
+        "بالظبط",
         # wanting: "ابي", "بدي", "عايز" + the job
         "ابي",
         "ابغى",
@@ -252,6 +262,9 @@ SEQUENCE = _folded(
 # Verb stems: a word made of "و" + one of these ("وافتح", "وابحث", "وارسله")
 # is a second job ("افتح يوتيوب وابحث عن ..."), so the request is not one
 # fast command (the planner takes it) unless matcher.COMPOUND reads it.
+# "tell me" too short for a stem: whole words only ("وقل لي"), so a name such
+# as "الكتب وقلم" is never cut.
+TELL = _folded({"قل", "قلي"})
 ACTION_STEMS = tuple(
     fold(w)
     for w in (
@@ -534,6 +547,10 @@ class Action:
     # not): only the examples as written count, never another verb.
     verbs_matter: bool = False
 
+    def said(self, arabic: bool) -> str:
+        """The command as a person says it: an example, which always runs it."""
+        return next((e for e in self.examples if e.isascii() != arabic), self.examples[0])
+
 
 def _press(*chords: str) -> tuple[str, ...]:
     return tuple(f"press {c}" for c in chords)
@@ -685,11 +702,15 @@ ACTIONS: tuple[Action, ...] = (
     Action(
         "mute",
         "كتم الصوت",
-        _press("mute"),
+        ("window mute",),  # the mute key would turn a muted sound on
         (
             "اكتم الصوت",
             "اقطع الصوت",
             "كتم الصوت",
+            "تكتم الصوت",
+            "تكتمي الصوت",
+            "تكتميلي الصوت",
+            "تسكت الصوت",
             "اكتم",
             "سكت الصوت",
             "اسكت الصوت",
@@ -713,10 +734,7 @@ ACTIONS: tuple[Action, ...] = (
     Action(
         "unmute",
         "إرجاع الصوت",
-        # Volume up turns sound back on (Windows unmutes on it); volume down
-        # puts the level back where it was. A mute key would mute again when
-        # the sound was already on.
-        _press("volumeup", "volumedown"),
+        ("window unmute",),
         (
             "رجع الصوت",
             "ارجع الصوت",
@@ -833,9 +851,7 @@ ACTIONS: tuple[Action, ...] = (
             "بدل البرنامج",
             "غير النافذه",
             "غير البرنامج",
-            "النافذه الثانيه",
             "البرنامج الثاني",
-            "روح للنافذه الثانيه",
             "روح للبرنامج الثاني",
             "التبديل بين النوافذ",
             "switch window",
@@ -853,6 +869,8 @@ ACTIONS: tuple[Action, ...] = (
         ("window maximize",),
         (
             "كبر الشاشه",
+            "تكبير الشاشه",
+            "تكبير النافذه",
             "كبر هالنافذه",
             "كبرها",
             "كبره",
@@ -942,6 +960,9 @@ ACTIONS: tuple[Action, ...] = (
             "ارفع سطوع الشاشه",
             "علي السطوع",
             "علي سطوع الشاشه",
+            "اعلي السطوع",
+            "اعلي سطوع الشاشه",
+            "اعلي الاضاءه",
             "زود السطوع",
             "زود سطوع الشاشه",
             "زيد السطوع",
@@ -995,7 +1016,7 @@ ACTIONS: tuple[Action, ...] = (
     Action(
         "task_view",
         "عرض كل النوافذ المفتوحة",
-        _press("cmd+tab"),
+        _press("win+tab"),
         (
             "وريني كل النوافذ",
             "ورني كل النوافذ",
@@ -1006,6 +1027,16 @@ ACTIONS: tuple[Action, ...] = (
             "البرامج المفتوحه",
             "عرض المهام",
             "تاسك فيو",
+            # 0.9.11, his words: these were looked up as a program's name.
+            "وريني النوافذ كلها",
+            "ورني النوافذ كلها",
+            "اعرض النوافذ كلها",
+            "افتح النوافذ كلها",
+            "افتح كل النوافذ",
+            "وريني النوافذ المفتوحه كلها",
+            "افتح النوافذ المفتوحه كلها",
+            "وريني النوافذ المنبثقه كلها",
+            "افتح النوافذ المنبثقه كلها",
             "task view",
             "open task view",
             "show all windows",
@@ -1116,6 +1147,9 @@ ACTIONS: tuple[Action, ...] = (
             "open search",
             "open windows search",
         ),
+        # "سو بحث" is "do the search" on the page in front, not "open the
+        # search of Windows": only the phrases above press Win+S.
+        verbs_matter=True,
     ),
     Action(
         "voice_typing",
@@ -1485,6 +1519,28 @@ ACTIONS: tuple[Action, ...] = (
         browser_only=True,
     ),
     Action(
+        # 0.9.12: "وريني كل التبويبات" showed the windows (Win+Tab). The tabs
+        # are the browser's: its own list of them, in Chrome and in Edge.
+        "tab_list",
+        "عرض تبويبات المتصفح",
+        _press("control+shift+a"),
+        (
+            "وريني التبويبات كلها",
+            "وريني كل التبويبات",
+            "ورني كل التبويبات",
+            "وريني التبويبات",
+            "اعرض كل التبويبات",
+            "اعرض التبويبات",
+            "وريني التابات",
+            "وريني كل التابات",
+            "show all tabs",
+            "show the tabs",
+            "list the tabs",
+            "search tabs",
+        ),
+        browser_only=True,
+    ),
+    Action(
         "next_tab",
         "التبويب التالي",
         _press("control+tab"),
@@ -1543,6 +1599,31 @@ ACTIONS: tuple[Action, ...] = (
         scroll=-3,
     ),
 )
+
+
+# What the model has to know about a command besides its examples.
+_MENU_NOTES = {
+    "screenshot": "takes a NEW one; the latest or last screenshot is a file that exists, not this",
+    "new_email": "an empty one; a message with a receiver or a text is not this",
+}
+
+
+def menu(scrolls: bool = True) -> str:
+    """ACTIONS as a list for a model: each id with three of its examples. The
+    model links a request in any wording or language to an id, and the code
+    decides what comes of it (plan.py `link`). `scrolls` False leaves out the
+    commands that have no command line."""
+    out = []
+    for a in ACTIONS:
+        if a.scroll and not scrolls:
+            continue
+        arabic = [e for e in a.examples if not e.isascii()]
+        english = [e for e in a.examples if e.isascii()]
+        three = [*english[:1], *arabic[: 3 - len(english[:1])]]
+        three += [e for e in a.examples if e not in three][: 3 - len(three)]
+        note = _MENU_NOTES.get(a.id) or ("only in a web browser" if a.browser_only else "")
+        out.append(f"{a.id}: {' | '.join(three)}" + (f" ({note})" if note else ""))
+    return "\n".join(out)
 
 
 @dataclass(frozen=True)
@@ -1669,7 +1750,21 @@ APPS: tuple[App, ...] = (
     App("إيبك قيمز", _open("Epic Games Launcher"), ("ايبك", "ايبك قيمز", "epic games", "epic")),
     App("كاب كت", _open("CapCut"), ("كاب كت", "كاب كات", "كابكت", "capcut", "cap cut")),
     App("كروم", _open("Chrome profile ?"), ("كروم", "جوجل كروم", "قوقل كروم", "chrome", "google chrome")),
-    App("إيدج", _open("Edge profile ?"), ("ايدج", "مايكروسوفت ايدج", "edge", "microsoft edge")),
+    App(
+        "إيدج",
+        _open("Edge profile ?"),
+        (
+            "ايدج",
+            "مايكروسوفت ايدج",
+            "edge",
+            "microsoft edge",
+            "متصفح مايكروسوفت",
+            "متصفح مايكروسوفت ايدج",
+            "متصفح ويندوز",
+            "microsoft browser",
+            "windows browser",
+        ),
+    ),
     App("فايرفوكس", _open("Firefox"), ("فايرفوكس", "فاير فوكس", "firefox")),
     App("وورد", _open("Word"), ("وورد", "الوورد", "ورد", "مايكروسوفت وورد", "word", "microsoft word")),
     App("إكسل", _open("Excel"), ("اكسل", "الاكسل", "اكسيل", "excel", "microsoft excel")),
@@ -1734,7 +1829,11 @@ APPS: tuple[App, ...] = (
         _open("Microsoft Store"),
         ("المتجر", "متجر مايكروسوفت", "مايكروسوفت ستور", "store", "microsoft store"),
     ),
-    App("أداة القص", _open("Snipping Tool"), ("اداه القص", "سنيبنج تول", "snipping tool")),
+    App(
+        "أداة القص",
+        _open("Snipping Tool"),
+        ("اداه القص", "سنيبنج تول", "سكرين ريكوردر", "snipping tool", "screen recorder"),
+    ),
     App(
         "الإعدادات",
         _open("Settings"),
@@ -1797,6 +1896,20 @@ APPS: tuple[App, ...] = (
         ("المستندات", "مستنداتي", "الدوكيومنتس", "مجلد المستندات", "documents", "my documents"),
     ),
     App("مجلد الصور", _open("Pictures"), ("مجلد الصور", "صوري", "pictures", "my pictures", "pictures folder")),
+    App(
+        "مجلد لقطات الشاشة",
+        _open("Screenshots"),
+        (
+            "لقطات الشاشه",
+            "مجلد لقطات الشاشه",
+            "مجلد اللقطات",
+            "مجلد screenshots",
+            "screenshots",
+            "screenshots folder",
+            "my screenshots",
+        ),
+    ),
+    App("ون درايف", _open("OneDrive"), ("ون درايف", "وان درايف", "مجلد ون درايف", "onedrive", "one drive")),
     App("مجلد الفيديو", _open("Videos"), ("مجلد الفيديوهات", "الفيديوهات", "فيديوهاتي", "videos", "my videos")),
     App("مجلد الموسيقى", _open("Music"), ("مجلد الموسيقى", "مجلد الاغاني", "music folder", "my music")),
     # Every place of Windows people ask for by name (launch.rs resolves it).

@@ -19,9 +19,80 @@ pub enum Pick {
 
 /// At most this many choices are read out.
 const MAX_CHOICES: usize = 8;
-const MAX_CHOICE_CHARS: usize = 60;
+const MAX_CHOICE_CHARS: usize = windolive_client_core::lines::MAX_OPEN_CHARS;
 /// Fewer consonants than this say too little ("كود" would be any "code").
 const MIN_SOUNDS: usize = 3;
+
+/// The one of `have` (file names) that `want` means: the whole name, or the
+/// name without its ending. Err: how many fit (0 or several).
+pub fn file(want: &str, have: &[String]) -> Result<String, usize> {
+    let wanted = normalize(want);
+    let stem = |n: &str| n.rsplit_once('.').map_or(n, |(s, _)| s).to_string();
+    let fits = |by: &dyn Fn(&str) -> String| -> Vec<&String> {
+        have.iter()
+            .filter(|n| !wanted.is_empty() && normalize(&by(n)) == wanted)
+            .collect()
+    };
+    let whole = fits(&|n| n.to_string());
+    let hits = if whole.is_empty() { fits(&stem) } else { whole };
+    if hits.is_empty() {
+        return near(&wanted, have);
+    }
+    match hits[..] {
+        [one] => Ok(one.clone()),
+        _ => Err(hits.len()),
+    }
+}
+
+/// A name that was heard, not read: every word said is in the file's name,
+/// one letter off at most ("العلم" and "علم"). Only when one file fits.
+fn near(wanted: &str, have: &[String]) -> Result<String, usize> {
+    // A number is part of the name however short it is: "Report 2" is never
+    // "Report" (0.9.18). Other single letters are slips of the ear.
+    let number = |w: &str| w.chars().all(|c| c.is_ascii_digit());
+    let said: Vec<&str> = wanted
+        .split(' ')
+        .filter(|w| w.chars().count() > 1 || number(w))
+        .collect();
+    // One short word fits too much.
+    if said.iter().map(|w| w.chars().count()).sum::<usize>() < 4 {
+        return Err(0);
+    }
+    let hits: Vec<&String> = have
+        .iter()
+        .filter(|n| {
+            let name = normalize(n);
+            let words: Vec<&str> = name.split(' ').collect();
+            said.iter().all(|s| words.iter().any(|w| one_off(s, w)))
+        })
+        .collect();
+    match hits[..] {
+        [one] => Ok(one.clone()),
+        _ => Err(hits.len()),
+    }
+}
+
+/// The same word, or a long enough one with a single letter added, left out
+/// or changed. Numbers are never "nearly" the same.
+fn one_off(a: &str, b: &str) -> bool {
+    let bare = |w: &str| {
+        w.strip_prefix("ال")
+            .filter(|r| r.chars().count() > 2)
+            .unwrap_or(w)
+            .to_string()
+    };
+    let (a, b) = (bare(a), bare(b));
+    if a == b {
+        return true;
+    }
+    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    if a.len().min(b.len()) < 4 || a.len().abs_diff(b.len()) > 1 || a.iter().chain(&b).any(|c| c.is_numeric()) {
+        return false;
+    }
+    let start = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    let end = a.iter().rev().zip(b.iter().rev()).take_while(|(x, y)| x == y).count();
+    start + end + 1 >= a.len().max(b.len())
+}
 
 /// Lowercase words only: "Google Chrome.exe" -> "google chrome", and
 /// "Notepad++" -> "notepad plus plus", which is not Notepad. Arabic
@@ -40,6 +111,7 @@ pub fn normalize(name: &str) -> String {
             'أ' | 'إ' | 'آ' | 'ٱ' => 'ا',
             'ة' => 'ه',
             'ى' => 'ي',
+            '٠'..='٩' => char::from(b'0' + (c as u32 - '٠' as u32) as u8),
             c if c.is_alphanumeric() => c,
             _ => ' ',
         })
@@ -225,6 +297,22 @@ pub fn pick(want: &str, have: &[String]) -> Pick {
     distinct.first().map_or(Pick::None, |(i, _)| Pick::One(*i))
 }
 
+/// A name as a list of names shows it: one line, without the list's own `|`.
+fn one_line(name: &str) -> String {
+    let plain = name.replace(|c: char| c == '|' || c.is_control(), " ");
+    plain.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Is `given` this `title` as a list showed it: with its `|` taken out, or
+/// cut at its end? A long title comes back from the brain that way, and it
+/// means that one window. Shorter than the shortest cut (the list of open
+/// windows, 48), the words are a person's and are matched as such.
+pub fn as_listed(given: &str, title: &str) -> bool {
+    const CUT: usize = 40;
+    let (given, shown) = (one_line(given), one_line(title));
+    given == shown && title.contains('|') || given.chars().count() >= CUT && shown.starts_with(&given)
+}
+
 /// `choose_app: Claude | Claude Dev`: the refusal that names the choices, for
 /// the brain to ask the person.
 pub fn choose(code: &str, names: &[String]) -> String {
@@ -232,12 +320,8 @@ pub fn choose(code: &str, names: &[String]) -> String {
         .iter()
         .take(MAX_CHOICES)
         .map(|n| {
-            let one: String = n
-                .chars()
-                .map(|c| if c == '|' || c.is_control() { ' ' } else { c })
-                .take(MAX_CHOICE_CHARS)
-                .collect();
-            one.split_whitespace().collect::<Vec<_>>().join(" ")
+            let one: String = one_line(n).chars().take(MAX_CHOICE_CHARS).collect();
+            one.trim_end().to_string()
         })
         .collect();
     format!("{code}: {}", list.join(" | "))
@@ -249,6 +333,34 @@ mod tests {
 
     fn names(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn a_file_is_found_by_what_was_heard() {
+        let have = names(&[
+            "يا كاتب قصة البحر لا تتعب.docx",
+            "Report 2025.xlsx",
+            "Report 2026.xlsx",
+            "Budget.xlsx",
+        ]);
+        assert_eq!(file("يا كاتب القصة لا تتعب", &have), Ok(have[0].clone()));
+        assert_eq!(file("يا كاتبة قصة البحر لا تتعب", &have), Ok(have[0].clone()));
+        assert_eq!(file("budgets", &have), Ok(have[3].clone()));
+        assert_eq!(file("report", &have), Err(2), "two fit: nobody guesses");
+        assert_eq!(file("report 2026", &have), Ok(have[2].clone()));
+        assert_eq!(file("report 2027", &have), Err(0));
+        assert_eq!(file("تقرير", &have), Err(0));
+    }
+
+    #[test]
+    fn a_number_in_a_name_is_part_of_it() {
+        let have = names(&["Report.docx", "تقرير.docx"]);
+        assert_eq!(file("Report 2", &have), Err(0));
+        assert_eq!(file("تقرير 2", &have), Err(0));
+        let have = names(&["Report.docx", "Report 2.docx", "تقرير.docx", "تقرير 2.docx"]);
+        assert_eq!(file("Report 2", &have), Ok(have[1].clone()));
+        assert_eq!(file("تقرير ٢", &have), Ok(have[3].clone()));
+        assert_eq!(file("تقرير", &have), Ok(have[2].clone()));
     }
 
     #[test]
@@ -368,5 +480,18 @@ mod tests {
             choose("choose_window", &names(&["a | b\nc", "Two"])),
             "choose_window: a b c | Two"
         );
+    }
+
+    #[test]
+    fn a_file_is_only_the_one_with_that_name() {
+        let have: Vec<String> = ["Budget.xlsx", "Budget 2.xlsx", "صورة العائلة", "Trip.jpg", "Trip.pdf"]
+            .map(String::from)
+            .to_vec();
+        assert_eq!(file("budget", &have).unwrap(), "Budget.xlsx");
+        assert_eq!(file("صوره العائله", &have).unwrap(), "صورة العائلة");
+        assert_eq!(file("trip.pdf", &have).unwrap(), "Trip.pdf");
+        assert_eq!(file("trip", &have), Err(2), "asked, never picked");
+        assert_eq!(file("bud", &have), Err(0), "part of a name is not a name");
+        assert_eq!(file("", &have), Err(0));
     }
 }

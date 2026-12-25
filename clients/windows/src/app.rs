@@ -529,8 +529,10 @@ pub fn rms(pcm: &[u8]) -> f64 {
         return 0.0;
     }
     let sum: f64 = pcm
-        .chunks_exact(2)
-        .map(|b| f64::from(i16::from_le_bytes([b[0], b[1]])).powi(2))
+        .as_chunks()
+        .0
+        .iter()
+        .map(|b| f64::from(i16::from_le_bytes(*b)).powi(2))
         .sum();
     (sum / n as f64).sqrt()
 }
@@ -544,6 +546,9 @@ pub struct MicGate {
     open_until: Option<std::time::Instant>,
     /// Loud sound heard while the agent talks, not yet long enough.
     loud: Vec<u8>,
+    /// What was not sent since the agent began to talk: bytes, the loudest
+    /// piece and the last one (RMS).
+    unsent: (usize, f64, f64),
 }
 
 /// What to do with the microphone's sound: `send` goes to the brain;
@@ -571,6 +576,13 @@ impl MicGate {
             heard.send = std::mem::take(&mut self.loud);
             heard.send.extend(pcm);
         } else if deaf || rms(&pcm) < BARGE_IN_RMS {
+            let level = rms(&pcm);
+            let (bytes, loudest, _) = self.unsent;
+            self.unsent = (
+                bytes + self.loud.len() + pcm.len(),
+                loudest.max(rms(&self.loud)).max(level),
+                level,
+            );
             self.loud.clear();
         } else {
             self.loud.extend(pcm);
@@ -581,6 +593,19 @@ impl MicGate {
             }
         }
         heard
+    }
+
+    /// For the log, once the agent is quiet: how much sound was kept out
+    /// while it talked, and how loud. The words of a person who spoke then,
+    /// too low to break in, are in it as well as the agent's own echo.
+    pub fn unsent_line(&mut self) -> Option<String> {
+        let (bytes, loudest, last) = std::mem::take(&mut self.unsent);
+        (bytes > 0).then(|| {
+            format!(
+                "microphone: {:.1} s not sent while the agent talked (loudest {loudest:.0}, at the end {last:.0}; {BARGE_IN_RMS:.0} breaks in)",
+                pcm_duration(bytes).as_secs_f64()
+            )
+        })
     }
 }
 
@@ -949,6 +974,19 @@ pub fn overlay_line(progress: &str) -> Option<String> {
     Some(fit(&text))
 }
 
+/// [`overlay_line`] for the bar. In Arabic a step reads as the list of what
+/// was done has it, with why it failed, never as "something went wrong".
+pub fn bar_line(progress: &str, arabic: bool) -> Option<String> {
+    if arabic
+        && let Some((kind, rest)) = progress.split_once(": ")
+        && kind.starts_with("step ")
+        && plain_problem(rest) != PROBLEM_ADMIN
+    {
+        return Some(fit(&crate::cmdlog::step(rest.trim(), true).1));
+    }
+    overlay_line(progress)
+}
+
 /// The overlay's last line for a finished run.
 pub fn finished_line(result: &Result<(), String>, drive: bool) -> String {
     match result {
@@ -1010,6 +1048,7 @@ pub const PROBLEM_PORT: &str =
     "Another program is using Windolive's port (8765). Close it or restart the PC, then try again.";
 pub const PROBLEM_ADMIN: &str =
     "Windows blocks clicks there (admin app, UAC prompt or lock screen). Do that step yourself.";
+pub const PROBLEM_ENGINE: &str = "Windolive's own engine did not answer. Close Windolive, open it and try again.";
 pub const PROBLEM_SLOW_START: &str =
     "Windolive's brain was slow to start (slow PC or antivirus scan). Press the shortcut again.";
 pub const PROBLEM_BLOCKED: &str =
@@ -1018,12 +1057,123 @@ pub const PROBLEM_BLOCKED: &str =
 pub const PROBLEM_LIVE_ENDED: &str =
     "The voice conversation dropped and did not come back. Press the shortcut to talk again.";
 pub const PROBLEM_TOO_LONG: &str = "The task took too long, so it was stopped.";
-pub const PROBLEM_REPEATING: &str = "The same step kept repeating and nothing changed, so I stopped.";
+pub const PROBLEM_REPEATING: &str =
+    "The same step kept repeating, so I stopped. Tell me what to change, or do it and say go on.";
+pub const PROBLEM_NO_WAY: &str = "I did not find a right way to do that, so I did nothing. Say it in other words.";
 pub const PROBLEM_NOT_SEEN: &str = "I could not see that it worked. Look at the screen, and tell me if it did not.";
 pub const PROBLEM_UNFINISHED: &str = "I tried many steps and did not finish. Say it another way, or in smaller parts.";
 pub const PROBLEM_WORKING: &str = "Still working on the last task. Say stop first, or wait a moment.";
 pub const PROBLEM_NO_SCREEN: &str = "The screen did not reach me, so nothing was done. Try again.";
-pub const PROBLEM_OTHER: &str = "Something went wrong. The details are in the log (right-click the icon by the clock).";
+pub const PROBLEM_OTHER: &str =
+    "Something went wrong. The details are in the fault log (right-click the icon by the clock).";
+
+/// The client's own refusals, by the code they begin with.
+pub const REFUSALS: [(&str, &str); 41] = [
+    (
+        "bad_command: interrupted by the user",
+        "You moved the mouse or pressed a key, so I stopped.",
+    ),
+    ("bad_command: stopped by the user", "You stopped it."),
+    ("open_not_found", "There is no app or folder with that name on this PC."),
+    (
+        "denied: windolive does not",
+        "I do not open command windows such as CMD or PowerShell. That keeps your PC safe.",
+    ),
+    ("window_not_found", "No open window has that name."),
+    (
+        "window_unchanged",
+        "The window did not change. It may be asking you something.",
+    ),
+    ("choose_", "There are several, so I am asking which one."),
+    (
+        "files_none",
+        "No file is selected. Click the file once, then tell me again.",
+    ),
+    (
+        "files_look",
+        "I could not see which file is selected. Click it once, then tell me again.",
+    ),
+    ("files_same", "It is in that folder already."),
+    (
+        "files_kept",
+        "That is one of your main folders, and I never delete those.",
+    ),
+    (
+        "files_missing",
+        "Nothing there has that name, and nothing else was touched.",
+    ),
+    (
+        "files_choose",
+        "Several things there have that name. Say the whole name.",
+    ),
+    (
+        "files_failed",
+        "Windows did not finish it. The file may be open, large or protected.",
+    ),
+    (
+        "files_place",
+        "I did not understand which folder. Say its name, like: the folder Trip on the desktop.",
+    ),
+    ("files_folder", "I found no folder with that name in your folders."),
+    ("brightness", "The brightness did not change this time."),
+    ("volume", "Windows found no sound output it can set."),
+    ("radio_none", "This PC has no Bluetooth that Windows can switch."),
+    ("radio", "Windows did not switch Bluetooth."),
+    ("bin:", "Windows did not empty the Recycle Bin."),
+    ("icons", "Windows did not change the desktop icons."),
+    ("save_exists", "A file with that name is there already, so it was kept."),
+    (
+        "save_",
+        "The document is not saved yet. Look whether the program is asking you something.",
+    ),
+    ("files_no_latest", "There is no file of that kind there."),
+    (
+        "app_refused",
+        "The app is on this PC, but Windows could not open it. I opened nothing else instead.",
+    ),
+    (
+        "onedrive_off",
+        "OneDrive is not set up on this PC, so I opened nothing.",
+    ),
+    (
+        "shot_none",
+        "I pressed the screenshot keys, but Windows saved no new picture.",
+    ),
+    (
+        "files_taken",
+        "Something there has that name already, and I did not replace it.",
+    ),
+    ("files_named", "That is its name already."),
+    ("recording_none", "Nothing is being recorded now."),
+    (
+        "recording_other",
+        "Windows' own recorder is open. Stop it with its own Stop button.",
+    ),
+    ("recording_failed", "The recording did not work, and there is no video."),
+    ("recording_", "Look for the recording box on the screen."),
+    ("taskbar_click", "I do not click taskbar icons by guessing."),
+    (
+        "open_not_front",
+        "The program I opened has not shown its window yet, so I typed nothing. Try again in a moment.",
+    ),
+    ("folder_exists", "Something with that name is there already."),
+    ("stale_target", "The screen changed before I pressed, so I look again."),
+    ("field_no_text", "That box did not take the text that way."),
+    (
+        "open: ",
+        "Windows could not open it. The app may need a repair or an update.",
+    ),
+    ("teach", "Teach mode did not start. Try it from the icon by the clock."),
+];
+
+/// Windolive's own brain on this PC did not answer the app.
+fn engine_silent(error: &str) -> bool {
+    use windolive_client_core::{runner::BRAIN_SILENT, session::NO_SESSION};
+    [BRAIN_SILENT, NO_SESSION].iter().any(|w| error.contains(w))
+        || ["cannot reach the brain:", "handshake failed:"]
+            .iter()
+            .any(|w| error.starts_with(w))
+}
 
 /// A raw error in words the person can act on, or the error itself when
 /// none fits. The full text stays in app.log.
@@ -1032,10 +1182,15 @@ pub fn plain_problem(error: &str) -> String {
     let has = |words: &[&str]| words.iter().any(|w| e.contains(w));
     let code =
         |c: &str| e.contains(&format!("http {c}")) || e.contains(&format!("({c})")) || e.contains(&format!(" {c} "));
-    if has(&["sendinput was blocked", "secure desktop", "uipi"]) {
+    if let Some((_, plain)) = REFUSALS.iter().find(|(code, _)| e.trim_start().starts_with(code)) {
+        (*plain).into()
+    } else if has(&["sendinput was blocked", "secure desktop", "uipi"]) {
         PROBLEM_ADMIN.into()
     } else if has(&["address already in use", "only one usage of each socket"]) {
         PROBLEM_PORT.into()
+    } else if engine_silent(error) {
+        // Before the words of the network below: this never left the PC.
+        PROBLEM_ENGINE.into()
     } else if has(&["did not listen on"]) {
         PROBLEM_SLOW_START.into()
     } else if has(&[
@@ -1077,6 +1232,8 @@ pub fn plain_problem(error: &str) -> String {
         PROBLEM_TOO_LONG.into()
     } else if has(&["kept repeating", "over and over"]) {
         PROBLEM_REPEATING.into()
+    } else if has(&["planned line was refused", "nothing ran"]) {
+        PROBLEM_NO_WAY.into()
     } else if has(&["without verification"]) {
         PROBLEM_NOT_SEEN.into()
     } else if has(&["without finishing"]) {
@@ -1159,6 +1316,24 @@ pub const ICON: &[u8] = include_bytes!("../packaging/windolive.ico");
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 0.9.11, his "آخر المشاكل" page: English and wrong reasons.
+    #[test]
+    fn a_refused_shell_and_a_job_with_no_way_are_said_plainly() {
+        for raw in [
+            "denied: Windolive does not open CMD (shells and script hosts)",
+            "denied: Windolive does not bring shells and script hosts to the front",
+        ] {
+            assert!(plain_problem(raw).starts_with("I do not open command windows"), "{raw}");
+        }
+        let raw = "Stopped: every planned line was refused for several turns, so nothing ran (each was not what was asked, or not allowed)";
+        assert_eq!(plain_problem(raw), PROBLEM_NO_WAY);
+        for plain in [PROBLEM_NO_WAY, &plain_problem("denied: Windolive does not open CMD")] {
+            assert_ne!(crate::i18n::to_arabic(plain), *plain, "no Arabic for {plain}");
+        }
+        assert!(crate::launch::is_start(" Start ") && crate::launch::is_start("start menu"));
+        assert!(!crate::launch::is_start("Start11") && !crate::launch::is_start(""));
+    }
 
     #[test]
     fn arabic_lines_read_right_to_left() {
@@ -1259,6 +1434,15 @@ mod tests {
             plain_problem("the brain did not listen on 127.0.0.1:8765 within 60 s, so it was stopped."),
             PROBLEM_SLOW_START
         );
+        // 0.9.18 said "No internet" for these: the app's own brain, on this PC.
+        for ours in [
+            "the Windolive brain did not answer within 30 s",
+            "handshake failed: IO error: timed out",
+            "cannot reach the brain: connection refused (os error 10061)",
+            "no session.created from the brain",
+        ] {
+            assert_eq!(plain_problem(ours), PROBLEM_ENGINE, "{ours}");
+        }
         assert_eq!(
             plain_problem("cannot start the bundled brain (python.exe): Access is denied. (os error 5)"),
             PROBLEM_BLOCKED
@@ -1270,6 +1454,7 @@ mod tests {
             PROBLEM_LIVE_ENDED,
             PROBLEM_TOO_LONG,
             PROBLEM_REPEATING,
+            PROBLEM_NO_WAY,
             PROBLEM_NOT_SEEN,
             PROBLEM_UNFINISHED,
             PROBLEM_WORKING,
@@ -1280,6 +1465,7 @@ mod tests {
             PROBLEM_MODEL,
             PROBLEM_PORT,
             PROBLEM_SLOW_START,
+            PROBLEM_ENGINE,
             PROBLEM_BLOCKED,
             PROBLEM_ADMIN,
         ] {
@@ -1726,6 +1912,10 @@ mod tests {
         // The agent stops while the person starts: nothing is lost.
         assert_eq!(say(&mut g, &loud, true, false, 6000), (0, false));
         assert_eq!(say(&mut g, &loud, false, false, 6100), (2 * one, false));
+        // The log says how much was kept out (seven pieces of 100 ms), once.
+        let line = g.unsent_line().unwrap();
+        assert!(line.starts_with("microphone: 0.7 s not sent"), "{line}");
+        assert_eq!(g.unsent_line(), None);
         assert_eq!(pcm_duration(48_000), std::time::Duration::from_secs(1));
     }
     #[test]

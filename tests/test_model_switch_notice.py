@@ -54,12 +54,21 @@ def test_the_user_is_told_once_that_another_model_took_over(monkeypatch):
         assert "strong" in said[0] and "small" in said[0] and "حد الاستخدام" in said[0]
         # The same thing a little later is not news; much later it is.
         t = s.clock.now()
-        await s.tell_switch("gemini:strong", "gemini:small", "busy")
+        await s.tell_switch("gemini:strong", "gemini:small", "limit")
         assert len(said) == 1
         s.switch_told = (t - SWITCH_AGAIN_S - 1,)
         s.planning = type("Brain", (), {"task": "open the report"})()
-        await s.tell_switch("gemini:strong", "gemini:small", "busy")
-        assert said[1].startswith("strong is busy right now")
+        await s.tell_switch("gemini:strong", "gemini:small", "limit")
+        assert said[1].startswith("strong reached its usage limit")
+
+    asyncio.run(main())
+
+
+def test_a_model_that_was_only_slow_is_replaced_without_a_word(monkeypatch):
+    async def main():
+        s, said = session(monkeypatch, lambda: planner("HTTP 503 from gemini: overloaded"))
+        assert await ask(s.planner_provider("x")) == 'done "ok"'
+        assert said == []
 
     asyncio.run(main())
 

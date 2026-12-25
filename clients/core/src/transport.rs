@@ -128,7 +128,15 @@ struct Pipe {
     err: Option<io::Error>,
     /// While set (the handshake), reads wait for data until this instant.
     block_until: Option<Instant>,
+    /// Asked while a read waits like that: false ends the wait.
+    wanted: Option<Wanted>,
 }
+
+/// Whether the person still wants what is being waited for.
+pub type Wanted = std::sync::Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// How often a waiting handshake asks whether it is still wanted.
+const ASK_WANTED: Duration = Duration::from_millis(100);
 
 impl Pipe {
     fn new(tcp: TcpStream) -> io::Result<Pipe> {
@@ -158,6 +166,7 @@ impl Pipe {
             done: false,
             err: None,
             block_until: None,
+            wanted: None,
         })
     }
 
@@ -202,13 +211,20 @@ impl Read for Pipe {
         }
         if self.pos >= self.buf.len() && !self.done {
             let next = match self.block_until {
-                Some(until) => self
-                    .rx
-                    .recv_timeout(until.saturating_duration_since(Instant::now()))
-                    .map_err(|e| match e {
-                        RecvTimeoutError::Timeout => Some(io::Error::from(ErrorKind::TimedOut)),
-                        RecvTimeoutError::Disconnected => None,
-                    }),
+                Some(until) => loop {
+                    let left = until.saturating_duration_since(Instant::now());
+                    match self.rx.recv_timeout(left.min(ASK_WANTED)) {
+                        Ok(next) => break Ok(next),
+                        Err(RecvTimeoutError::Disconnected) => break Err(None),
+                        Err(RecvTimeoutError::Timeout) if left <= ASK_WANTED => {
+                            break Err(Some(io::Error::from(ErrorKind::TimedOut)));
+                        }
+                        Err(RecvTimeoutError::Timeout) => {}
+                    }
+                    if self.wanted.as_ref().is_some_and(|w| !w()) {
+                        break Err(Some(io::Error::other("not wanted any more")));
+                    }
+                },
                 None => self.rx.try_recv().map_err(|e| match e {
                     TryRecvError::Empty => Some(io::Error::from(ErrorKind::WouldBlock)),
                     TryRecvError::Disconnected => None,
@@ -253,13 +269,20 @@ pub struct WsTransport {
 
 impl WsTransport {
     pub fn connect(url: &str, timeout: Duration) -> Result<Self, String> {
+        Self::connect_while(url, timeout, std::sync::Arc::new(|| true))
+    }
+
+    /// [`connect`](Self::connect) that also ends when `wanted` says no.
+    pub fn connect_while(url: &str, timeout: Duration, wanted: Wanted) -> Result<Self, String> {
         let addr = loopback_addr(url)?;
         let stream = TcpStream::connect_timeout(&addr, timeout).map_err(|e| format!("cannot reach the brain: {e}"))?;
         stream.set_nodelay(true).ok();
         let mut pipe = Pipe::new(stream).map_err(|e| e.to_string())?;
         pipe.block_until = Some(deadline_after(timeout));
+        pipe.wanted = Some(wanted);
         let (mut ws, _resp) = tungstenite::client::client(url, pipe).map_err(|e| format!("handshake failed: {e}"))?;
         ws.get_mut().block_until = None;
+        ws.get_mut().wanted = None;
         Ok(WsTransport { ws, close_reason: None })
     }
 }
@@ -373,6 +396,7 @@ mod tests {
             done: false,
             err: None,
             block_until: None,
+            wanted: None,
         }
     }
 

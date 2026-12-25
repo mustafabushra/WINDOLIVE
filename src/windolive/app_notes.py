@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import tempfile
 import time
 from contextlib import contextmanager
@@ -66,6 +67,24 @@ def _while_shared(op):
                 raise
             time.sleep(delay)
     return op()
+
+
+def keep_unread(path) -> None:
+    """Copy a data file this version could not read, before it is written over.
+
+    A store that cannot read its file (broken JSON, or written by another
+    version of Windolive) starts empty, and its next save used to replace the
+    file: everything the person had taught was gone for good. The copy is
+    named after the file's own time, so the same file is copied once and a
+    later one does not replace it. Never raises: a copy that cannot be made
+    must not stop the command that is saving."""
+    try:
+        path = Path(path)
+        kept = path.with_name(f"{path.name}.kept-{int(path.stat().st_mtime)}")
+        if not kept.exists():
+            shutil.copy2(path, kept)
+    except OSError:
+        pass
 
 
 class AppNotesError(ValueError):

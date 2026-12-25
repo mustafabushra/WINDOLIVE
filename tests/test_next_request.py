@@ -19,6 +19,9 @@ def requests(monkeypatch, tmp_path, steps, *, owner=True, modes=None, **cfg):
     for name in ("OPENAI_API_KEY", "OPENROUTER_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY"):
         monkeypatch.delenv(name, raising=False)
     NoNetwork(monkeypatch)
+    # Never this computer's own memory: an answer kept from one run ("the
+    # second profile", twice) would be used in the next and nothing asked.
+    cfg.setdefault("memory", False)
     out = []
 
     async def go():
@@ -57,7 +60,9 @@ def test_it_and_undo_reach_the_last_request(monkeypatch, tmp_path):
         ['open "Downloads"'],
         ['window minimize "Downloads"'],
         ['window front "Downloads"'],
-        ["press control+z"],
+        # 0.9.11: said again, undo goes one step further back in its record
+        # (the open), where it used to press Ctrl+Z into whatever was in front.
+        ['window minimize "Downloads"'],
     ]
 
 
@@ -85,7 +90,7 @@ def test_the_planner_is_told_the_question_it_asked_once():
     assert s.question_hint() is None
 
 
-def test_the_wrong_button_marks_the_last_request_and_starts_nothing(monkeypatch, tmp_path):
+def test_the_wrong_button_reports_and_takes_no_direct_command_away(monkeypatch, tmp_path):
     from test_fast_flow import play
 
     async def script(pc):
@@ -96,6 +101,10 @@ def test_the_wrong_button_marks_the_last_request_and_starts_nothing(monkeypatch,
         await asyncio.sleep(0.2)
         assert len(pc.s.tasks.list()) == before
         assert pc.s.last_fast is None
-        assert pc.s.fast_phrases().blocked(fast.key_of("خذ سكرين شوت"))
+        # The button reports. It does not take the direct command away: on
+        # 0.9.11 the owner's reports had sent "show the desktop" and ten more
+        # of his requests to the model for a week.
+        assert not pc.s.fast_phrases().blocked(fast.key_of("خذ سكرين شوت"))
+        assert await pc.ask("خذ سكرين شوت") == ["press cmd+printscreen"]
 
     play(monkeypatch, script)

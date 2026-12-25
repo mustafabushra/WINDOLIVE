@@ -6,8 +6,10 @@
   Per-machine install into Program Files; bin\ goes on PATH. A Start menu
   entry "Windolive" (with the Windolive icon) runs bin\windolive-app.exe: an
   icon next to the clock, push to talk (Ctrl+Space) and a small bar on screen,
-  no console window. windolive.cmd stays for people who want the terminal. The installer shows the license, progress, and a last page that says
-  where Windolive went and how to start it. Apps and features lists it.
+  no console window. The same shortcut goes on the desktop. windolive.cmd
+  stays for people who want the terminal. The installer shows the license,
+  progress, and a last page that opens Windolive when it closes (a ticked box);
+  the first start shows the welcome tour. Apps and features lists it.
 
   Built on the public msi job, which also installs it, checks the Start menu
   entry and the Apps and features entry, and removes it (check-msi.ps1).
@@ -39,7 +41,7 @@
       <Directory Id="INSTALLFOLDER" Name="Windolive" />
     </StandardDirectory>
 
-    <!-- Everything build-msi.ps1 staged: bin\ (the app and the command line client), brain\, windolive.cmd, windolive-brain.cmd, LICENSE.txt. -->
+    <!-- Everything build-msi.ps1 staged: bin\ (the app and the command line client), brain\, windolive.cmd, windolive-brain.cmd, LICENSE.txt, THIRD-PARTY-NOTICES.txt. -->
     <ComponentGroup Id="Staged" Directory="INSTALLFOLDER">
       <Files Include="$(var.StageDir)\**" />
     </ComponentGroup>
@@ -64,19 +66,76 @@
       </Component>
     </StandardDirectory>
 
+    <!-- The desktop shortcut, for all users. An update removes and installs
+         every component, so one the person deleted would come back each time:
+         it is made on the first install only, and kept when it is there. -->
+    <Property Id="DESKTOPOFFERED" Secure="yes">
+      <RegistrySearch Id="FindDesktopOffered" Root="HKLM" Key="Software\Windolive" Name="DesktopShortcut" Type="raw" />
+    </Property>
+    <Property Id="DESKTOPLINK" Secure="yes">
+      <DirectorySearch Id="FindPublicDesktop" Path="[%PUBLIC]\Desktop" Depth="0">
+        <FileSearch Id="FindDesktopLink" Name="Windolive.lnk" />
+      </DirectorySearch>
+    </Property>
+    <Component Id="DesktopOffered" Directory="INSTALLFOLDER" Guid="56117053-EB8D-4259-A222-65B6890936F2">
+      <RegistryValue Root="HKLM" Key="Software\Windolive" Name="DesktopShortcut" Type="integer" Value="1" KeyPath="yes" />
+    </Component>
+    <StandardDirectory Id="DesktopFolder">
+      <Component Id="DesktopEntry" Guid="33B6D21E-6709-4C61-A39F-BCA17349612D" Condition="NOT DESKTOPOFFERED OR DESKTOPLINK">
+        <Shortcut Id="WindoliveDesktop"
+                  Name="Windolive"
+                  Description="Talk to Windows: hold Ctrl+Space and say what to do"
+                  Target="[INSTALLFOLDER]bin\windolive-app.exe"
+                  Icon="WindoliveIcon"
+                  WorkingDirectory="INSTALLFOLDER" />
+        <RegistryValue Root="HKCU" Key="Software\Windolive" Name="DesktopEntry" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </StandardDirectory>
+
+    <!-- Native messaging: Chrome and Edge start bin\windolive-page-bridge.exe
+         for the Windolive extension, and for no other, by the file named
+         here. Removed with the app. -->
+    <Component Id="ChromeBridge" Directory="INSTALLFOLDER" Guid="7C0E2B4E-5D4B-4B55-9B1F-3E0B2C5E7A11">
+      <RegistryValue Root="HKLM" Key="Software\Google\Chrome\NativeMessagingHosts\com.windolive.page" Type="string" Value="[INSTALLFOLDER]browser\com.windolive.page.json" KeyPath="yes" />
+    </Component>
+    <Component Id="EdgeBridge" Directory="INSTALLFOLDER" Guid="A3D6F1C2-8E47-4D0A-B6C9-52F7E1D4C8B3">
+      <RegistryValue Root="HKLM" Key="Software\Microsoft\Edge\NativeMessagingHosts\com.windolive.page" Type="string" Value="[INSTALLFOLDER]browser\com.windolive.page.json" KeyPath="yes" />
+    </Component>
+
     <Feature Id="Main" Title="Windolive" Level="1">
       <ComponentGroupRef Id="Staged" />
       <ComponentRef Id="PathEntry" />
       <ComponentRef Id="StartMenuEntry" />
+      <ComponentRef Id="DesktopOffered" />
+      <ComponentRef Id="DesktopEntry" />
+      <ComponentRef Id="ChromeBridge" />
+      <ComponentRef Id="EdgeBridge" />
     </Feature>
 
     <!-- License, progress and a last page. The last page names the folder,
-         set at run time so [INSTALLFOLDER] is the real one. -->
+         set at run time so [INSTALLFOLDER] is the real one, and opens the app
+         when it closes. That runs in the installer's own window, as the person
+         who started it, never with the installer's rights; a silent install or
+         an update shows no last page and opens nothing here. -->
     <ui:WixUI Id="WixUI_Minimal" />
     <WixVariable Id="WixUILicenseRtf" Value="$(var.LicenseRtf)" />
     <SetProperty Id="WIXUI_EXITDIALOGOPTIONALTEXT"
-                 Value="Windolive is in [INSTALLFOLDER]. Start it from the Start menu, then hold Ctrl+Space and speak."
+                 Value="Windolive is in [INSTALLFOLDER]. It is on the desktop and in the Start menu. Hold Ctrl+Space and speak."
                  After="CostFinalize"
                  Sequence="ui" />
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT" Value="Open Windolive now" />
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOX" Value="1" />
+    <CustomAction Id="OpenWindolive"
+                  Directory="INSTALLFOLDER"
+                  ExeCommand="&quot;[INSTALLFOLDER]bin\windolive-app.exe&quot;"
+                  Execute="immediate"
+                  Return="asyncNoWait" />
+    <UI>
+      <Publish Dialog="ExitDialog"
+               Control="Finish"
+               Event="DoAction"
+               Value="OpenWindolive"
+               Condition="WIXUI_EXITDIALOGOPTIONALCHECKBOX = 1 AND NOT Installed" />
+    </UI>
   </Package>
 </Wix>

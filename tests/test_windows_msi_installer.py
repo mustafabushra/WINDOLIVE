@@ -151,7 +151,32 @@ def test_windolive_wxs_defines_nothing_wixui_minimal_defines():
     # SetProperty is a custom action named Set<Id>; the property it sets is not defined.
     clashes = {kind: ours[kind] & WIXUI_MINIMAL_502[kind] for kind in ours}
     assert not any(clashes.values()), clashes
-    assert ours["Property"] == {"ARPURLINFOABOUT", "ARPHELPLINK", "ARPPRODUCTICON"}, "the check sees our properties"
+    assert ours["Property"] == {
+        "ARPURLINFOABOUT",
+        "ARPHELPLINK",
+        "ARPPRODUCTICON",
+        "DESKTOPOFFERED",
+        "DESKTOPLINK",
+        "WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT",
+        "WIXUI_EXITDIALOGOPTIONALCHECKBOX",
+    }, "the check sees our properties"
+
+
+def test_the_last_page_opens_the_app_and_a_deleted_shortcut_stays_deleted():
+    props = {p.get("Id"): p.get("Value") for p in wxs().iter(f"{W}Property")}
+    assert props["WIXUI_EXITDIALOGOPTIONALCHECKBOX"] == "1", "ticked"
+    (opens,) = [p for p in wxs().iter(f"{W}Publish") if p.get("Dialog") == "ExitDialog"]
+    assert (opens.get("Control"), opens.get("Event"), opens.get("Value")) == ("Finish", "DoAction", "OpenWindolive")
+    # Not after an uninstall or a repair, and only when the box is ticked.
+    assert opens.get("Condition") == "WIXUI_EXITDIALOGOPTIONALCHECKBOX = 1 AND NOT Installed"
+    (action,) = [a for a in wxs().iter(f"{W}CustomAction") if a.get("Id") == "OpenWindolive"]
+    assert action.get("ExeCommand") == '"[INSTALLFOLDER]bin\\windolive-app.exe"'
+    assert action.get("Execute") == "immediate", "deferred would run with the installer's rights"
+    assert action.get("Return") == "asyncNoWait", "the installer closes while the app runs"
+    (desktop,) = [c for c in wxs().iter(f"{W}Component") if c.get("Id") == "DesktopEntry"]
+    assert desktop.get("Condition") == "NOT DESKTOPOFFERED OR DESKTOPLINK"
+    # The real machine check presses the pages and looks for the app.
+    assert '(Wait-OnPage "Install" 20)' in CHECK and "the app did not open when the installer closed" in CHECK
 
 
 def test_the_build_pins_the_ui_extension_and_passes_the_license():
@@ -164,7 +189,7 @@ def test_the_build_pins_the_ui_extension_and_passes_the_license():
 def test_the_build_ships_the_client_and_the_app_both_checked():
     # The command line client and the app, each checked for a VC++ runtime import.
     assert "--bin windolive-windows --bin windolive-app" in SCRIPT
-    assert 'foreach ($Exe in @("windolive-windows.exe", "windolive-app.exe"))' in SCRIPT
+    assert 'foreach ($Exe in @("windolive-windows.exe", "windolive-app.exe", "windolive-page-bridge.exe"))' in SCRIPT
     assert 'check_msi.py") imports (Join-Path $Stage "bin\\$Exe")' in SCRIPT
     assert 'foreach ($Launcher in @("windolive.cmd", "windolive-brain.cmd", "bin\\windolive-brain.cmd"))' in SCRIPT
     assert '($Text -replace "`r?`n", "`r`n")' in SCRIPT, "launchers are written with CRLF"

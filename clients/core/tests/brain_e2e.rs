@@ -265,16 +265,11 @@ fn the_runner_stops_on_escape_twice_from_the_monitor() {
         t,
     };
     let hooks = windolive_client_core::runner::RunHooks {
-        target: windolive_client_core::runner::FAKE_TARGET,
-        consent: None,
-        owner_token: None,
-        confirmer: None,
-        progress: None,
-        wrong: false,
         user_events: Box::new(move || {
             polls += 1;
             if polls == 2 { vec![esc(1.0), esc(1.3)] } else { vec![] }
         }),
+        ..windolive_client_core::runner::RunHooks::fake()
     };
     let out =
         windolive_client_core::runner::run_with("windolive-test/0.1", &a, fakes::backends(None).0, hooks).unwrap();

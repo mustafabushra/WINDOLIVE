@@ -15,6 +15,7 @@ from dataclasses import dataclass
 
 from ..commands import parse_line, quote
 from . import catalog
+from .files import browser_search
 from .matcher import clean, split
 from .text import fold, is_arabic, near, stem
 
@@ -36,6 +37,9 @@ class Choice:
     browser: str = ""  # profile: the browser the client named
     text: str = ""  # the request that led here
     t: float = 0.0
+    # Asked in the middle of a model's job: `rest` is not known, so after the
+    # answer ran the request itself says whether anything is left.
+    open_ended: bool = False
 
 
 def parse(error: str, line: str, rest=(), text: str = "", t: float = 0.0) -> Choice | None:
@@ -54,13 +58,20 @@ def parse(error: str, line: str, rest=(), text: str = "", t: float = 0.0) -> Cho
     return Choice(code.removeprefix("choose_"), options, line, tuple(rest), browser, text, t)
 
 
+def spoken(option: str) -> str:
+    """A name as it is said: a profile can be named with a whole web address,
+    which nobody wants read out."""
+    short = re.split(r"https?://|www\.", option)[0].strip(" -|") or re.sub(r"^https?://(www\.)?", "", option)
+    return short if len(short) <= 30 else short[:29].rstrip() + "…"
+
+
 def question(c: Choice) -> str:
     """What the user is asked, in the language they used."""
     arabic = any(is_arabic(w) for w in split(c.text).written)
     # Eight profile names take a voice 17 seconds to read: the first ones are
     # said, and an answer may still be any of them (`answer`).
     said = c.options if len(c.options) <= SAID_NAMES + 1 else c.options[:SAID_NAMES]
-    names = ("، " if arabic else ", ").join(f"{i}) {o}" for i, o in enumerate(said, 1))
+    names = ("، " if arabic else ", ").join(f"{i}) {spoken(o)}" for i, o in enumerate(said, 1))
     if left := len(c.options) - len(said):
         names += f"، و{left} غيرها. قل الاسم أو الرقم." if arabic else f", and {left} more. Say the name or number."
     if arabic:
@@ -117,6 +128,37 @@ def wants_always(text: str) -> bool:
     return any(w in _ALWAYS for w in words) or any(p in every for p in pairs)
 
 
+_ALL = _f("كلها كلهم كلهن كل الكل جميعها جميعهم جميع الجميع all everything every")
+_BOTH = _f("كلتاهما ثنتينهم الثنتين ثنتينها اثنينهم الاثنين both")
+_WINDOWS = _f("نافذه النافذه نوافذ النوافذ شباك الشبابيك شبابيك window windows the of them it")
+
+
+def _without_verb(c: Choice, words: list[str]) -> list[str]:
+    """ "أغلق نافذة الطقس" answers "which window shall I close?": its verb
+    says again what the question is about. Any other verb is a new request."""
+    from .plan import action_of
+
+    line = parse_line(c.line)
+    about = line.args.get("action") if c.kind == "window" and getattr(line, "verb", "") == "window" else None
+    if not about or len(words) < 2:
+        return words
+    verb = words[0].removeprefix("و")
+    forms = (verb, *(verb.removesuffix(e) for e in ("هم", "ها", "ه")))
+    return words[1:] if any(action_of(v) == about for v in forms) else words
+
+
+def wants_all(c: Choice, text: str) -> bool:
+    """ "أغلقها كلها", to "which window shall I close?"."""
+    line = parse_line(c.line)
+    if c.kind != "window" or getattr(line, "verb", "") != "window" or line.args.get("action") != "close":
+        return False
+    if len(text) > 120 or "?" in text or "؟" in text:
+        return False
+    words = _without_verb(c, clean(text).folded)
+    every = _ALL | _BOTH if len(c.options) == 2 else _ALL
+    return bool(set(words) & every) and set(words) <= every | _WINDOWS | _FILLER
+
+
 def answer(c: Choice, text: str) -> str | None:
     """The option `text` picks: one of `c.options`, or the name as said when
     it may be one written in another alphabet ("مصطفى" for "mustafa"), which
@@ -124,7 +166,7 @@ def answer(c: Choice, text: str) -> str | None:
     if len(text) > 120 or "\n" in text.strip() or "?" in text or "؟" in text:
         return None
     w = clean(text)
-    words = [f for f in w.folded if f not in _ALWAYS]
+    words = _without_verb(c, [f for f in w.folded if f not in _ALWAYS])
     if not words or len(words) > 7:
         return None
     if [f for f in words if f != "اي"] in (["واحد"], ["وحده"]) and "اي" in words or words in (["any"], ["any", "one"]):
@@ -133,6 +175,9 @@ def answer(c: Choice, text: str) -> str | None:
     said = " ".join(words)
     folded = [" ".join(split(o).folded) for o in c.options]
     exact = [i for i, o in enumerate(folded) if o == said]
+    if not exact:
+        short = [" ".join(split(spoken(o)).folded) for o in c.options]
+        exact = [i for i, o in enumerate(short) if o == said]
     if len(exact) == 1:
         return c.options[exact[0]]
     ordinals = {_ORDINALS[f] for f in words if f in _ORDINALS and f != "one"}
@@ -155,10 +200,10 @@ def answer(c: Choice, text: str) -> str | None:
         return c.options[fits[0]]
     if fits or len(core) > 3:
         return None
-    from .plan import _JOB_VERBS, NOT_APPS
+    from .plan import JOB_VERBS, NOT_APPS
 
     first = w.folded[0]
-    if first in _JOB_VERBS and first not in _FILLER or any(f in catalog.SEARCH_VERBS for f in core):
+    if first in JOB_VERBS and first not in _FILLER or any(f in catalog.SEARCH_VERBS for f in core):
         return None  # a new request
     if any(stem(f) in NOT_APPS or f in catalog.NEGATIONS or f in catalog.QUESTIONS for f in core):
         return None
@@ -169,12 +214,28 @@ def answer(c: Choice, text: str) -> str | None:
     return " ".join(x for x, f in zip(w.written, w.folded, strict=True) if f in keep)
 
 
+def asked_about(c: Choice) -> str:
+    """The name the question is about: the program that was asked for, or
+    the browser whose profile it is. "" for a window."""
+    p = parse_line(c.line)
+    if c.kind == "window" or p is None or getattr(p, "verb", "") != "open":
+        return ""
+    text = str(p.args["text"])
+    if c.kind == "profile":
+        found = browser_search(text)
+        return c.browser or (found[0] if found else text).partition(" profile ")[0]
+    return text
+
+
 def line_for(c: Choice, option: str) -> str:
     """The refused line again, with the option named exactly."""
     p = parse_line(c.line)
     if c.kind == "profile":
-        browser = c.browser or str(p.args["text"]).partition(" profile ")[0]
-        return f"open {quote(f'{browser} profile {option}')}"
+        text = str(p.args["text"])
+        found = browser_search(text)
+        browser = c.browser or (found[0] if found else text).partition(" profile ")[0]
+        tail = f" search {found[1]}" if found else ""
+        return f"open {quote(f'{browser} profile {option}{tail}')}"
     if c.kind == "window" and p is not None and getattr(p, "verb", "") == "window":
         return f"window {p.args['action']} {quote(option)}"
     return f"open {quote(option)}"
@@ -194,6 +255,11 @@ def with_saved(lines, prefs: dict[str, str]) -> tuple[str, ...]:
     """The lines with the user's saved profile where a line would ask."""
     out = []
     for line in lines:
+        p = parse_line(line)
+        found = browser_search(str(p.args["text"])) if getattr(p, "verb", "") == "open" else None
+        if found and " profile " not in found[0] and (saved := prefs.get(found[0].lower())):
+            out.append(f"open {quote(f'{found[0]} profile {saved} search {found[1]}')}")
+            continue
         key = browser_key(line)
         saved = prefs.get(key) if key else None
         if saved:

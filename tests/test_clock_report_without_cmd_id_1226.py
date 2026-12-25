@@ -30,7 +30,7 @@ def test_a_refused_shortcut_with_a_changed_screen_does_not_crash_the_task(monkey
     async def run():
         async with client("background", platform="windows") as (ws, s):
             s.cfg.provider = "openrouter:test/planner"
-            await send(ws, "input.text.append", text="open Notepad and type hello")
+            await send(ws, "input.text.append", text="use Notepad to greet my team")
             # win+r is refused in the brain: no computer.commands for it, and
             # the next turn's line comes first.
             done = (await until(ws, "computer.commands"))["cmds"][0]
@@ -69,15 +69,16 @@ def test_report_skips_a_line_that_never_got_a_command_id():
 
 def test_a_result_without_a_command_id_is_skipped_not_the_batch(monkeypatch):
     as_brain_host(monkeypatch, "windows")
-    planner(monkeypatch, [['done "ok"']], [])
+    planner(monkeypatch, [["click 4 6"], ['done "ok"']], [])
 
     async def run():
         async with client("background", platform="windows") as (ws, s):
             s.cfg.provider = "openrouter:test/planner"
-            await send(ws, "input.text.append", text="say ok")
+            await send(ws, "input.text.append", text="press the button")
             c = (await until(ws, "computer.commands"))["cmds"][0]
             results = [{"ok": True, "at": 1}, "not a result", {"cmd_id": c["cmd_id"], "at": 1, "ok": True}]
             await send(ws, "computer.command.results", results=results)
+            await ack(ws, (await until(ws, "computer.commands"))["cmds"][0])
             await until(ws, "task.updated", state="done")
             assert not s.stopped
 

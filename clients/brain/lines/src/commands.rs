@@ -46,6 +46,7 @@ pub const MIN_COPY_PX: i64 = 8;
 pub const MAX_TYPE_CHARS: usize = 2_000;
 pub const MAX_POINT_CHARS: usize = 200;
 pub const MAX_OPEN_CHARS: usize = 200;
+pub const MAX_LINK_CHARS: usize = 2000;
 pub const MAX_LABEL_CHARS: usize = 120;
 pub const MAX_ELEMENT_ID: i64 = 100_000;
 pub const GRID: i64 = 1000;
@@ -551,10 +552,17 @@ pub fn parse_line(
             ));
         }
         if verb == "open" {
-            if !(!strip(&t).is_empty() && len(&t) <= MAX_OPEN_CHARS && is_printable(&t)) {
-                return bad(format!(
-                    "open needs an app, folder or link (1-{MAX_OPEN_CHARS} printable chars)"
-                ));
+            // A link is longer than a name (commands.py `open_limit`).
+            let lower = t.to_lowercase();
+            let link = ["https://", "http://", "mailto:"].iter().any(|s| lower.starts_with(s));
+            let limit = if link { MAX_LINK_CHARS } else { MAX_OPEN_CHARS };
+            if !(!strip(&t).is_empty() && len(&t) <= limit && is_printable(&t)) {
+                let most = if len(&t) > MAX_OPEN_CHARS && is_printable(&t) {
+                    limit
+                } else {
+                    MAX_OPEN_CHARS
+                };
+                return bad(format!("open needs an app, folder or link (1-{most} printable chars)"));
             }
             if let Some(error) = link_error(&t) {
                 return bad(error.to_string());

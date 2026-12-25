@@ -13,12 +13,14 @@
     parts of pywin32 that mcp uses;
   - bin\ is on the machine PATH, and windolive-brain.cmd and windolive-windows.exe
     found by name there are the installed ones;
-  - removing it takes away the entry, the Start menu entry, the folder and the
-    PATH entry.
+  - removing it takes away the entry, both shortcuts, the folder and the PATH
+    entry;
+  - installed by hand, through the installer's own pages, the app opens when
+    the last page closes.
   Both msiexec logs are written next to the MSI.
 
 .EXAMPLE
-  pwsh clients/windows/packaging/check-msi.ps1 -Msi clients/windows/packaging/out/Windolive-0.9.8-x64.msi
+  pwsh clients/windows/packaging/check-msi.ps1 -Msi clients/windows/packaging/out/Windolive-0.9.20-x64.msi
 #>
 param(
   [Parameter(Mandatory = $true)] [string] $Msi,
@@ -37,6 +39,7 @@ if (-not $Version) {
 $Logs = Split-Path -Parent $Msi
 $InstallDir = Join-Path $env:ProgramFiles "Windolive"
 $Shortcut = Join-Path $env:ProgramData "Microsoft\Windows\Start Menu\Programs\Windolive.lnk"
+$DesktopLink = Join-Path $env:PUBLIC "Desktop\Windolive.lnk"
 $UninstallKeys = @(
   "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*",
   "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*"
@@ -66,9 +69,31 @@ if ($Entry.Publisher -ne "Windolive") { throw "Apps and features: publisher '$($
 if (-not ($Entry.UninstallString -match "MsiExec\.exe")) { throw "Apps and features: no uninstall command ($($Entry.UninstallString))" }
 Write-Host "Apps and features: $($Entry.DisplayName) $($Entry.DisplayVersion)"
 
-foreach ($f in @("windolive.cmd", "windolive-brain.cmd", "bin\windolive-brain.cmd", "bin\windolive-windows.exe", "bin\windolive-app.exe", "brain\python\python.exe", "LICENSE.txt")) {
+foreach ($f in @("windolive.cmd", "windolive-brain.cmd", "bin\windolive-brain.cmd", "bin\windolive-windows.exe", "bin\windolive-app.exe", "bin\windolive-page-bridge.exe", "browser\com.windolive.page.json", "browser\extension\manifest.json", "browser\extension\background.js", "browser\extension\page.js", "brain\python\python.exe", "LICENSE.txt", "THIRD-PARTY-NOTICES.txt")) {
   if (-not (Test-Path -LiteralPath (Join-Path $InstallDir $f))) { throw "missing after install: $f" }
 }
+
+# The browser bridge: Chrome and Edge are told of one file, the file names a
+# program that is there, and lets in the one extension that was installed
+# beside it (its id is the SHA-256 of the key in its manifest, in a to p).
+$HostFile = Join-Path $InstallDir "browser\com.windolive.page.json"
+foreach ($Key in @("HKLM:\SOFTWARE\Google\Chrome\NativeMessagingHosts\com.windolive.page", "HKLM:\SOFTWARE\Microsoft\Edge\NativeMessagingHosts\com.windolive.page")) {
+  $Registered = (Get-ItemProperty -LiteralPath $Key -ErrorAction Stop)."(default)"
+  if ($Registered -ne $HostFile) { throw "$Key names '$Registered', expected $HostFile" }
+}
+$HostJson = Get-Content -LiteralPath $HostFile -Raw | ConvertFrom-Json
+if ($HostJson.name -ne "com.windolive.page" -or $HostJson.type -ne "stdio") { throw "browser bridge file: name or type is wrong" }
+$BridgeExe = [IO.Path]::GetFullPath((Join-Path (Split-Path -Parent $HostFile) $HostJson.path))
+if ($BridgeExe -ne (Join-Path $InstallDir "bin\windolive-page-bridge.exe")) { throw "browser bridge file names $BridgeExe" }
+$ExtKey = (Get-Content -LiteralPath (Join-Path $InstallDir "browser\extension\manifest.json") -Raw | ConvertFrom-Json).key
+$Sha = [Security.Cryptography.SHA256]::Create().ComputeHash([Convert]::FromBase64String($ExtKey))
+$ExtId = -join ($Sha[0..15] | ForEach-Object { [char](97 + ($_ -shr 4)); [char](97 + ($_ -band 15)) })
+if (@($HostJson.allowed_origins) -notcontains "chrome-extension://$ExtId/") { throw "browser bridge file does not let in the installed extension ($ExtId)" }
+# Started by anything but that extension, or with the app not running, the
+# bridge ends at once and says nothing.
+$Bridge = Start-Process -FilePath $BridgeExe -ArgumentList "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/" -PassThru -Wait
+if ($Bridge.ExitCode -ne 0) { throw "the browser bridge exited with $($Bridge.ExitCode)" }
+Write-Host "Browser bridge: registered for Chrome and Edge, extension $ExtId"
 
 # What a user types in a new CMD window finds both commands on PATH (public
 # #1105: windolive-brain.cmd was only in the install folder, not on PATH). A new
@@ -112,6 +137,10 @@ $Want = Join-Path $InstallDir "bin\windolive-app.exe"
 if ($Link.TargetPath -ne $Want) { throw "the Start menu entry points at '$($Link.TargetPath)', expected '$Want'" }
 if (-not $Link.IconLocation -or $Link.IconLocation -like ",*") { throw "the Start menu entry has no icon" }
 Write-Host "Start menu: Windolive -> $($Link.TargetPath) (icon $($Link.IconLocation))"
+if (-not (Test-Path -LiteralPath $DesktopLink)) { throw "no desktop shortcut at $DesktopLink" }
+$OnDesktop = (New-Object -ComObject WScript.Shell).CreateShortcut($DesktopLink)
+if ($OnDesktop.TargetPath -ne $Want) { throw "the desktop shortcut points at '$($OnDesktop.TargetPath)', expected '$Want'" }
+Write-Host "desktop: Windolive -> $($OnDesktop.TargetPath)"
 
 # (PowerShell turns $null into "" for a string argument: [NullString]::Value
 # is the real null FindWindowW needs to match any title.)
@@ -229,6 +258,58 @@ Write-Host "uninstall"
 Invoke-Msiexec @("/x", "`"$Msi`"", "/qn", "/norestart", "/l*v", "`"$(Join-Path $Logs 'uninstall.log')`"")
 if (Get-AppsEntry) { throw "Apps and features still lists Windolive after uninstall" }
 if (Test-Path -LiteralPath $Shortcut) { throw "the Start menu entry is still there after uninstall" }
+if (Test-Path -LiteralPath $DesktopLink) { throw "the desktop shortcut is still there after uninstall" }
 if (Test-Path -LiteralPath $InstallDir) { throw "$InstallDir is still there after uninstall" }
 if ((Get-MachinePathEntries) -contains $BinDir) { throw "machine PATH still has $BinDir after uninstall" }
+foreach ($Key in @("HKLM:\SOFTWARE\Google\Chrome\NativeMessagingHosts\com.windolive.page", "HKLM:\SOFTWARE\Microsoft\Edge\NativeMessagingHosts\com.windolive.page")) {
+  if (Test-Path -LiteralPath $Key) { throw "$Key is still there after uninstall" }
+}
+
+# As a person installs it: the installer's own pages, pressed one by one. The
+# last page opens the app.
+Write-Host "install by hand"
+Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+$Pages = Start-Process -FilePath "msiexec.exe" -ArgumentList @("/i", "`"$Msi`"", "/l*v", "`"$(Join-Path $Logs 'install-by-hand.log')`"") -PassThru
+# The control with this name (its & access key left out) in an installer page.
+function Find-OnPage([string] $Name) {
+  $Root = [Windows.Automation.AutomationElement]::RootElement
+  $IsPage = New-Object Windows.Automation.PropertyCondition ([Windows.Automation.AutomationElement]::ClassNameProperty), "MsiDialogCloseClass"
+  foreach ($Page in $Root.FindAll([Windows.Automation.TreeScope]::Children, $IsPage)) {
+    foreach ($E in $Page.FindAll([Windows.Automation.TreeScope]::Descendants, [Windows.Automation.Condition]::TrueCondition)) {
+      if (($E.Current.Name -replace "&", "") -like $Name -and $E.Current.IsEnabled -and -not $E.Current.IsOffscreen) { return $E }
+    }
+  }
+}
+function Wait-OnPage([string] $Name, [int] $Seconds) {
+  $Until = (Get-Date).AddSeconds($Seconds)
+  while ((Get-Date) -lt $Until) {
+    $E = Find-OnPage $Name
+    if ($E) { return $E }
+    Start-Sleep -Milliseconds 300
+  }
+  throw "the installer never showed '$Name'"
+}
+try {
+  (Wait-OnPage "I accept the terms*" 60).GetCurrentPattern([Windows.Automation.TogglePattern]::Pattern).Toggle()
+  (Wait-OnPage "Install" 20).GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+  $Finish = Wait-OnPage "Finish" 600
+  $Box = (Wait-OnPage "Open Windolive now" 10).GetCurrentPattern([Windows.Automation.TogglePattern]::Pattern)
+  if ($Box.Current.ToggleState -ne [Windows.Automation.ToggleState]::On) { throw "'Open Windolive now' is not ticked" }
+  if (Get-Process -Name "windolive-app" -ErrorAction SilentlyContinue) { throw "the app opened before the last page closed" }
+  $Finish.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+  $Until = (Get-Date).AddSeconds(30)
+  do {
+    Start-Sleep -Milliseconds 300
+    $Opened = Get-Process -Name "windolive-app" -ErrorAction SilentlyContinue
+  } while (-not $Opened -and (Get-Date) -lt $Until)
+  if (-not $Opened) { throw "the app did not open when the installer closed" }
+  if ($Opened[0].Path -ne $Want) { throw "the installer opened $($Opened[0].Path), expected $Want" }
+  Write-Host "installed by hand: the app opened when the last page closed"
+} finally {
+  # Only what this check started.
+  Get-Process -Name "windolive-app" -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $Want } | Stop-Process -Force
+  Get-Process -Name "python" -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$InstallDir*" } | Stop-Process -Force
+  if (-not $Pages.HasExited) { $Pages | Stop-Process -Force -ErrorAction SilentlyContinue }
+}
+Invoke-Msiexec @("/x", "`"$Msi`"", "/qn", "/norestart", "/l*v", "`"$(Join-Path $Logs 'uninstall-by-hand.log')`"")
 Write-Host "install check: PASS"

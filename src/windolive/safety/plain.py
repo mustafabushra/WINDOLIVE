@@ -27,6 +27,8 @@ SIGN_IN = "sign_in"
 CLOSE = "close"
 PC = "pc"
 FILES = "files"
+GONE = "gone"
+BIN = "bin"
 ENTER = "enter"
 
 _KINDS = (
@@ -67,9 +69,23 @@ _WHY = {
     DELETE: ("هذا يحذف، وممكن ما يرجع.", "This deletes something, and it may not come back."),
     PAY: ("هذا فيه دفع أو شراء.", "This pays or buys something."),
     SIGN_IN: ("هذا فيه تسجيل دخول أو كلمة سر.", "This signs in or uses a password."),
+    GONE: ("كل اللي فيها ينحذف وما يرجع.", "Everything in it is deleted for good."),
+    BIN: (
+        "يروح لسلة المحذوفات، وتقدر ترجّعه منها.",
+        "It goes to the Recycle Bin, and you can bring it back from there.",
+    ),
     FILES: ("ممكن يكون تغيير سويته أنت قبل.", "It may be a change you made yourself earlier."),
     ENTER: ("إذا هذي محادثة، راح ينرسل.", "If this is a chat, it will be sent."),
+    PC: ("أي شي ما انحفظ ممكن يضيع.", "Anything not saved may be lost."),
     CLOSE: ("أي شي ما انحفظ فيه ممكن يضيع.", "Anything not saved there may be lost."),
+}
+_PLACES_AR = {
+    "desktop": "سطح المكتب",
+    "downloads": "التنزيلات",
+    "documents": "المستندات",
+    "pictures": "الصور",
+    "music": "الموسيقى",
+    "videos": "الفيديوهات",
 }
 _ROLES_AR = {
     "button": "زر",
@@ -126,6 +142,24 @@ def _where(cmd: Command, size: tuple[int, int] | None, ar: bool) -> str:
     return f"{'in' if at == 'middle' else 'at'} the {at} of the screen"
 
 
+def rewrite_question(request: str) -> str:
+    """One question for "clear it and write ...": the whole wish in the
+    user's own words, and what it costs."""
+    said = clean(request, 160)
+    if arabic(request):
+        return f"أسوي طلبك كله: «{said}»؟ اللي مكتوب الحين بينمسح."
+    return f"Do all of it: “{said}”? What is written there now is cleared."
+
+
+def close_all_question(names: list[str], request: str) -> str:
+    """One question for several windows, each by its name."""
+    each = "، " if arabic(request) else ", "
+    said = each.join(f"«{clean(n, 60)}»" if arabic(request) else f"“{clean(n, 60)}”" for n in names)
+    if arabic(request):
+        return f"أقفل هذي النوافذ كلها ({len(names)}): {said}؟"
+    return f"Close all {len(names)} of these windows: {said}?"
+
+
 def question(
     cmd: Command,
     reason: str = "",
@@ -169,6 +203,17 @@ def question(
             "Undo the last change to your files (a move, copy, rename or delete)?",
         )
         kind = FILES
+    elif verb == "window" and cmd.args.get("action") == "delete_files":
+        at, _, what = clean(cmd.args.get("text", ""), 90).rpartition("/")
+        where = _PLACES_AR.get(at.lower(), at) if at.lower() != "files" else ""
+        ask = say(
+            f"أحذف «{what}»" + (f" من {where}؟" if where else "؟"),
+            f"Delete “{what}”" + (f" from {at}?" if where else "?"),
+        )
+        kind = BIN
+    elif verb == "window" and cmd.args.get("action") == "empty_bin":
+        ask = say("أفرّغ سلة المحذوفات كلها؟", "Empty the whole Recycle Bin?")
+        kind = GONE
     elif verb == "window":
         what = clean(cmd.args.get("text", ""))
         ask = say(f"أقفل نافذة «{what}»؟", f"Close the “{what}” window?") if what else ""
@@ -186,6 +231,12 @@ def question(
                 say(f"أضغط {combo}؟ يفتح «تشغيل» أو يقفل الجهاز.", f"Press {combo}? It opens Run or locks the PC."),
                 PC,
             )
+        elif reason.startswith("turns the PC off"):
+            ask = say(
+                f"أضغط {combo} في قائمة ويندوز؟ ممكن يطفي الجهاز أو ينوّمه أو يسجّل خروجك.",
+                f"Press {combo} in the Windows menu? It may turn the PC off, put it to sleep or sign you out.",
+            )
+            kind = PC
         elif typed and "Enter" in combo:
             if kind_of(request) == SEND or reason.startswith("sends"):
                 ask, kind = say(f"أرسل «{typed}»{inside}؟", f"Send “{typed}”{inside}?"), None
@@ -199,6 +250,9 @@ def question(
             ask = say(f"أضغط «{name}»{inside}؟", f"Press “{name}”{inside}?")
         else:
             ask = say(f"أضغط {combo}{inside}؟", f"Press {combo}{inside}?")
+    elif reason.startswith("turns the PC off"):
+        ask = say(f"أضغط «{name}»؟ هذا يوقف شغل الجهاز.", f"Press “{name}”? It ends what the PC is doing.")
+        kind = PC
     elif name:
         role = m["role"].strip() if m else ""
         word = _ROLES_AR.get(role, "") if ar else {"menuitem": "item"}.get(role, role)

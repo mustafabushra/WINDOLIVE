@@ -2,7 +2,7 @@ import asyncio
 
 import pytest
 
-from windolive.providers import fallbacks_for
+from windolive.providers import fallback, fallbacks_for
 from windolive.providers.base import ProviderError
 from windolive.providers.fallback import FallbackProvider, should_move_on
 
@@ -81,7 +81,9 @@ def test_the_chosen_model_gets_another_chance_later():
     assert run(p) == ["from b"]
     now[0] = 100
     assert run(p) == ["from b"]
-    now[0] = 400
+    now[0] = 900
+    assert run(p) == ["from b"]  # not in the middle of the same half hour
+    now[0] = 1900
     assert run(p) == ["from a"]
 
 
@@ -163,13 +165,13 @@ def test_a_model_over_its_limit_is_left_alone_longer_each_time():
     stubs["c"] = Counted("c")
     p = FallbackProvider("a", ["b", "c"], stubs.__getitem__, clock=lambda: now[0])
     times = []
-    for minute in range(0, 120, 2):
+    for minute in range(0, 400, 2):
         now[0] = minute * 60.0
         asked.clear()
         assert run(p) == ["from c"]
         if "a" in asked:
             times.append(minute)
-    assert times == [0, 6, 26, 106]
+    assert times == [0, 30, 150, 330]
 
 
 def test_the_switch_is_told_once_with_the_model_that_answered():
@@ -182,3 +184,177 @@ def test_the_switch_is_told_once_with_the_model_that_answered():
 
     p.on_switch = on_switch
     assert run(p) == ["from c"] and told == [("a", "c", "limit")]
+
+
+class Hangs(Stub):
+    async def stream(self, messages, **kw):
+        await asyncio.sleep(30)
+        yield "too late"
+
+
+class Slow(Stub):
+    """Says its first word after `after` seconds."""
+
+    after = 0.1
+    closed = False
+
+    async def stream(self, messages, **kw):
+        try:
+            await asyncio.sleep(self.after)
+            yield "slow"
+            await asyncio.sleep(0.01)
+            yield "er"
+        finally:
+            self.closed = True
+
+
+@pytest.fixture
+def quick(monkeypatch):
+    monkeypatch.setattr(fallback, "ASK_ANOTHER_S", 0.05)
+    monkeypatch.setattr(fallback, "ASK_ANOTHER_AGAIN_S", 0.01)
+
+
+def test_a_model_that_hangs_is_overtaken_and_left_alone_longer(quick):
+    """0.9.9 live test: 63 to 73 s until ReadTimeout, in the middle of a request."""
+    now, told = [0.0], []
+    p = FallbackProvider("a", ["b"], lambda s: Hangs(s) if s == "a" else Stub(s), clock=lambda: now[0])
+
+    async def on_switch(*what):
+        told.append(what)
+
+    p.on_switch = on_switch
+    assert p._patience(0) == 0.05
+    assert run(p) == ["from b"] and p.name == "b" and told == [("a", "b", "busy")]
+    now[0] = 301.0
+    assert p._patience(0) == 0.01, "tried again, for less time"
+    assert run(p) == ["from b"]
+    now[0] = 301.0 + 400.0
+    assert p._resting(0), "the second failure rests it twice as long"
+
+
+def test_a_slow_model_that_answers_first_is_still_used(quick):
+    slow = Slow("a")
+    p = FallbackProvider("a", ["b"], lambda s: slow if s == "a" else Hangs(s))
+    assert run(p) == ["slow", "er"] and p.name == "a" and not p._rest
+
+
+def test_the_model_that_lost_is_closed(quick):
+    lost = Slow("a")
+    lost.after = 30
+    p = FallbackProvider("a", ["b"], lambda s: lost if s == "a" else Stub(s))
+    assert run(p) == ["from b"] and lost.closed
+
+
+def test_a_backup_that_fails_does_not_end_the_wait(quick):
+    p = FallbackProvider("a", ["b"], lambda s: Slow(s) if s == "a" else Stub(s, ["HTTP 429 from x"]))
+    assert run(p) == ["slow", "er"] and p.name == "a"
+
+
+def test_an_error_after_the_first_words_is_raised():
+    class Breaks(Stub):
+        async def stream(self, messages, **kw):
+            yield "half"
+            raise ProviderError("HTTP 503 from x")
+
+    p = FallbackProvider("a", ["b"], lambda s: Breaks(s) if s == "a" else Stub(s))
+    with pytest.raises(ProviderError):
+        run(p)
+
+
+def test_the_last_model_left_is_waited_for(quick):
+    assert run(FallbackProvider("a", [], Slow)) == ["slow", "er"]
+    p = FallbackProvider("a", ["b"], lambda s: Stub(s, ["HTTP 503 from x"]) if s == "a" else Slow(s))
+    assert run(p) == ["slow", "er"]
+
+
+def test_a_silent_model_is_cancelled_at_the_limit_even_with_no_answer_yet(monkeypatch):
+    monkeypatch.setattr(fallback, "ASK_ANOTHER_S", 0.02)
+    monkeypatch.setattr(fallback, "GIVE_UP_S", 0.06)
+    stuck, slow = Slow("a"), Slow("b")
+    stuck.after, slow.after = 0.12, 0.2  # "a" would have answered first, after the limit
+    p = FallbackProvider("a", ["b"], {"a": stuck, "b": slow}.__getitem__)
+    assert run(p) == ["slow", "er"] and p.name == "b" and stuck.closed and p._resting(0)
+
+
+def test_with_no_other_model_the_same_one_is_asked_once_more(quick):
+    asked = []
+
+    class StuckOnce(Stub):
+        async def stream(self, messages, **kw):
+            asked.append(1)
+            if len(asked) == 1:
+                await asyncio.sleep(30)
+            yield "second try"
+
+    p = FallbackProvider("a", ["b"], lambda s: StuckOnce(s) if s == "b" else Stub(s, ["HTTP 429 from x"]))
+    assert run(p) == ["second try"] and len(asked) == 2
+
+
+def test_a_local_model_with_no_backup_is_never_asked_twice(quick):
+    asked = []
+
+    class Once(Slow):
+        async def stream(self, messages, **kw):
+            asked.append(1)
+            async for t in super().stream(messages, **kw):
+                yield t
+
+    assert run(FallbackProvider("a", [], Once)) == ["slow", "er"] and len(asked) == 1
+
+
+# ------------------------------------- a model over its limit, after a restart
+
+
+def test_a_model_over_its_limit_is_not_asked_again_after_a_restart(tmp_path):
+    import json
+
+    rests = tmp_path / "model-rest.json"
+    asked = []
+
+    def make(spec, errors=("HTTP 429 from x: quota",)):
+        stub = Stub(spec, list(errors) if spec == "a" else [])
+        real = stub.stream
+
+        async def stream(messages, **kw):
+            asked.append(spec)
+            async for t in real(messages, **kw):
+                yield t
+
+        stub.stream = stream
+        return stub
+
+    first = FallbackProvider("a", ["b"], make, rest_file=rests)
+    assert run(first) == ["from b"] and asked == ["a", "b"]
+    assert list(json.loads(rests.read_text(encoding="utf-8"))) == ["a"]
+
+    # The app is started again: `a` would answer now, but it is over its
+    # limit for a while yet, so the request goes straight to `b`.
+    asked.clear()
+    again = FallbackProvider("a", ["b"], lambda s: make(s, ()), rest_file=rests)
+    assert run(again) == ["from b"] and asked == ["b"]
+
+
+def test_a_rest_that_is_over_or_unreadable_is_forgotten(tmp_path):
+    import json
+    import time
+
+    rests = tmp_path / "model-rest.json"
+    rests.write_text(json.dumps({"a": [time.time() - 5, 1]}), encoding="utf-8")
+    assert run(FallbackProvider("a", ["b"], lambda s: Stub(s), rest_file=rests)) == ["from a"]
+    rests.write_text("not json", encoding="utf-8")
+    assert run(FallbackProvider("a", ["b"], lambda s: Stub(s), rest_file=rests)) == ["from a"]
+    # A clock that was set forward when it was written never rests it for days.
+    rests.write_text(json.dumps({"a": [time.time() + 30 * 86400, 1]}), encoding="utf-8")
+    p = FallbackProvider("a", ["b"], lambda s: Stub(s), rest_file=rests)
+    assert p._rest[0][0] - p._clock() <= fallback.LIMIT_REST_MAX_S + 1
+
+
+def test_the_file_goes_when_the_model_answers_again(tmp_path):
+    rests = tmp_path / "model-rest.json"
+    now = [0.0]
+    errors = {"a": ["HTTP 429 from x: quota"]}
+    p = FallbackProvider("a", ["b"], lambda s: Stub(s, errors.get(s, [])), clock=lambda: now[0], rest_file=rests)
+    assert run(p) == ["from b"] and rests.exists()
+    now[0] += fallback.LIMIT_REST_MAX_S + 1
+    assert run(p) == ["from a"]
+    assert not rests.exists()

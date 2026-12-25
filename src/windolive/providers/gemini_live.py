@@ -16,8 +16,9 @@ import base64
 import json
 import re
 import ssl
+import sys
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, AsyncIterator, Callable, Mapping, Sequence
 from urllib.parse import urlparse
 
@@ -83,6 +84,8 @@ class LiveSessionConfig:
     turn_coverage: str | None = None
     media_resolution: str | None = None
     thinking_level: str | None = None
+    # The model may stay silent when what it hears is not meant for it.
+    proactive_audio: bool = False
     proactive_video: bool = False
     # A prebuilt voice ("Kore", "Puck", ...); None = the model's default.
     voice_name: str | None = None
@@ -174,11 +177,17 @@ def build_setup_message(
             resumption["handle"] = resumption_handle
         setup["sessionResumption"] = resumption
 
-    if cfg.proactive_video:
-        setup["proactivity"] = {"proactiveAudio": True, "proactiveVideo": True}
+    if cfg.proactive_audio or cfg.proactive_video:
+        setup["proactivity"] = {"proactiveAudio": True}
+        if cfg.proactive_video:
+            setup["proactivity"]["proactiveVideo"] = True
 
     return {"setup": setup}
 
+
+# Models that refused `proactive_audio`, while this process runs: the next
+# conversation does not lose a second to asking again.
+_ALWAYS_ANSWERS: set[str] = set()
 
 REVIVE_DELAYS_S = (0.0, 0.5, 1.5, 3.0, 6.0)
 MAX_REVIVALS_A_MINUTE = 5
@@ -275,7 +284,28 @@ class GeminiLiveSession:
         await self.close()
 
     async def connect(self, timing: StreamTiming | None = None) -> None:
-        """Open the WebSocket, send `setup`, and wait for `setupComplete`."""
+        """Open the WebSocket, send `setup`, and wait for `setupComplete`.
+        A model that does not know `proactive_audio` is connected without it."""
+        if not self.config.proactive_audio or self.model in _ALWAYS_ANSWERS:
+            return await self._open(timing, replace(self.config, proactive_audio=False))
+        try:
+            return await self._open(timing, self.config)
+        except ProviderError as exc:
+            if self._ended or limited(str(exc)) or not fatal(str(exc)):
+                raise
+            refused = exc
+        try:
+            await self._open(timing, replace(self.config, proactive_audio=False))
+        except ProviderError:
+            raise refused from None  # the setting was not the reason
+        _ALWAYS_ANSWERS.add(self.model)
+        print(
+            f"live check: {self.model} cannot stay silent for talk that is not meant for it, connected without that",
+            file=sys.stderr,
+            flush=True,
+        )
+
+    async def _open(self, timing: StreamTiming | None, config: LiveSessionConfig) -> None:
         self._closed = False
         url = build_ws_url(self.base_url)
         ssl_ctx = ssl.create_default_context(cafile=certifi.where()) if url.startswith("wss://") else None
@@ -292,7 +322,7 @@ class GeminiLiveSession:
 
             setup_msg = build_setup_message(
                 self.model,
-                self.config,
+                config,
                 system_instruction=self.system_instruction,
                 tools=self.tools,
                 max_tokens=self.max_tokens,

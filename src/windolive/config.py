@@ -186,6 +186,14 @@ def check_base_url(vendor: str, url: str) -> None:
 # The repeat detector and Esc twice still stop a run that goes nowhere.
 DEFAULT_MAX_TURNS = 6
 DRIVE_MAX_TURNS = 10
+DEFAULT_MAX_SECONDS = 120.0
+# A job on the user's own Windows PC goes on while it gets somewhere (0.9.18: a
+# booking was cut at exactly 10 turns): it stops after STILL_TURNS turns that
+# brought nothing new, and after LONG_TURNS or LONG_SECONDS it asks whether to
+# go on. Limits the user has set themselves are kept as they are.
+LONG_TURNS = 30
+LONG_SECONDS = 360.0
+STILL_TURNS = 4
 
 
 @dataclass
@@ -212,7 +220,7 @@ class Config:
     # run), DEFAULT_MAX_TURNS otherwise. Any other value, from the config
     # file, WINDOLIVE_MAX_TURNS or --max-turns, is used in every mode.
     max_turns: int = 0
-    max_seconds: float = 120.0
+    max_seconds: float = DEFAULT_MAX_SECONDS
     max_tokens: int = 600
     frames_per_turn: int = 1
     app_response_timeout_s: float = 1.5
@@ -387,6 +395,10 @@ class Config:
         if self.max_turns > 0:
             return self.max_turns
         return DRIVE_MAX_TURNS if mode == "drive" else DEFAULT_MAX_TURNS
+
+    def own_limits(self) -> bool:
+        """Has the user set how long a job may take?"""
+        return self.max_turns > 0 or self.max_seconds != DEFAULT_MAX_SECONDS
 
     def public_dict(self) -> dict[str, Any]:
         """Config for logs. Contains env var names only, never values."""

@@ -38,8 +38,9 @@ def _route(monkeypatch, configured, local=None, downloaded="parakeet:v3"):
 def _started(monkeypatch, cfg):
     said = []
 
-    async def start(text, user=False):
+    async def start(text, user=False, **_):
         said.append(text)
+        return {"task_id": 1}
 
     async def run():
         s = Session(cfg)
@@ -109,7 +110,7 @@ def test_a_failing_downloaded_model_reports_the_configured_error(monkeypatch):
 def test_a_failure_after_the_speech_was_recognized_never_asks_for_a_fallback(monkeypatch):
     _route(monkeypatch, _Says("open safari"), downloaded=None)
 
-    async def start(text, user=False):
+    async def start(text, user=False, **_):
         raise RuntimeError("planner down")
 
     err, _ = _listen(Config(stt="openai:gpt-4o-mini-transcribe"), monkeypatch, start=start)
@@ -169,8 +170,9 @@ def _receive(data, pointer_before=None):
         async def emit(kind, **d):
             events.append((kind, d))
 
-        async def start(text, user=False):
+        async def start(text, user=False, **_):
             started.append((text, user))
+            return {"task_id": 1}
 
         async def stop(*args, **_k):
             if not args:  # a stop word; close() calls stop(False) on the way out

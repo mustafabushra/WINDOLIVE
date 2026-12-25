@@ -12,13 +12,16 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use windolive_client_core::consent::{self, Gate};
+use windolive_client_core::door::{self, Entry};
+use windolive_client_core::lane::Voice;
 use windolive_client_core::runner::Typed;
+use windolive_client_core::transport::Wanted;
 use windows::Win32::Foundation::{
     ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM,
 };
@@ -49,11 +52,15 @@ use super::settings::{self as look, SettingsUi, *};
 use super::store;
 use crate::app::{self, Hotkey, Request, Settings};
 use crate::bar::{self as barlogic, Phase};
+use crate::echo::{Echo, Levels};
 use crate::i18n::{self, tr};
 
 const WM_TRAY: u32 = WM_APP + 1;
 const WM_OVERLAY: u32 = WM_APP + 2;
 const WM_DONE: u32 = WM_APP + 3;
+const WM_TAUGHT: u32 = WM_APP + 41;
+/// "دروسي" was asked for (`window lessons`).
+const WM_LESSONS: u32 = WM_APP + 42;
 /// Another start of the same version asks the running one to open Settings.
 const WM_OPEN_SETTINGS: u32 = WM_APP + 4;
 /// From another thread: hide the bar after `wparam` ms.
@@ -71,6 +78,7 @@ const TIMER_TALK: usize = 1;
 const TIMER_HIDE: usize = 2;
 /// Quit asked during a task: quit now even if the task has not ended.
 const TIMER_QUIT: usize = 3;
+const TIMER_MISSED: usize = 4;
 
 const ID_TYPE: usize = 10;
 const ID_DRIVE: usize = 11;
@@ -84,6 +92,7 @@ const ID_CHECK_UPDATE: usize = 18;
 const ID_CMDLOG: usize = 19;
 const ID_MISSED_COPY: usize = 40;
 const ID_MISSED_CLEAR: usize = 41;
+const ID_LESSONS: usize = 43;
 const ID_TOUR: usize = 20;
 const ID_EDIT: i32 = 100;
 const TITLE: PCWSTR = w!("Windolive");
@@ -108,6 +117,11 @@ static PENDING: Mutex<Option<super::update::Ready>> = Mutex::new(None);
 static CHECK_NOW: OnceLock<Sender<()>> = OnceLock::new();
 /// The ready update was told on the bar (a task was running when it arrived).
 static UPDATE_TOLD: AtomicBool = AtomicBool::new(false);
+/// `window teach "NAME"` was asked for: watch once the running task or
+/// conversation has ended ("" asks for the name first).
+static TEACH_AFTER: Mutex<Option<String>> = Mutex::new(None);
+/// The conversation that asked for it goes on after the lesson.
+static LIVE_AGAIN: AtomicBool = AtomicBool::new(false);
 /// The ask box is asking for the name of a job to teach, not a request.
 /// On-device speech model: 0 not checked, 1 downloading, 2 ready, 3 failed.
 static SPEECH: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
@@ -130,8 +144,9 @@ enum Job {
     /// Keys or the model changed in Settings: start the brain again with them.
     Restart,
     Run(Request, bool),
-    /// A Live conversation with this live model; `bool`: real control.
-    Live(Option<String>, bool),
+    /// A Live conversation with this live model; `bool`: real control. The
+    /// microphone is open already.
+    Live(Option<String>, bool, Voice),
 }
 
 struct Ui {
@@ -193,19 +208,21 @@ fn settings_path() -> Option<PathBuf> {
     home().map(|h| app::settings_path(&h))
 }
 
-fn log_path() -> PathBuf {
+pub(super) fn log_path() -> PathBuf {
     let base = env("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
     base.join("Windolive").join("app.log")
 }
 
-fn log(line: &str) {
+pub(super) fn log(line: &str) {
     let file = LOG.get_or_init(|| {
         let path = log_path();
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
+        // The runs before this one stay beside it (`runlog`).
+        crate::runlog::make_room(&path);
         Mutex::new(std::fs::File::create(path).ok())
     });
     if let Ok(mut f) = file.lock()
@@ -219,6 +236,11 @@ fn log(line: &str) {
 
 fn message(text: &str, style: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
     log(&format!("dialog: {}", text.lines().next().unwrap_or_default()));
+    message_over(None, text, style)
+}
+
+/// [`message`] over `owner`, which waits for the answer; not in app.log.
+fn message_over(owner: Option<HWND>, text: &str, style: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
     super::ask::note_opened();
     let text = wide(&tr(text));
     let style = if crate::i18n::arabic() {
@@ -229,7 +251,7 @@ fn message(text: &str, style: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
     // SAFETY: both strings outlive the call.
     unsafe {
         MessageBoxW(
-            None,
+            owner,
             PCWSTR(text.as_ptr()),
             TITLE,
             style | MB_TOPMOST | MB_SETFOREGROUND,
@@ -244,6 +266,11 @@ fn yes(text: &str, style: MESSAGEBOX_STYLE) -> bool {
 /// Show `text` on the bar in `phase` (from any thread).
 fn show(text: &str, phase: Phase) {
     log(&format!("bar: {text}"));
+    show_unlogged(text, phase);
+}
+
+/// [`show`] for what app.log must not keep: words the person typed.
+fn show_unlogged(text: &str, phase: Phase) {
     let shown = tr(text);
     let shown = if phase == Phase::Problem && i18n::arabic() {
         app::arabic_problem(shown)
@@ -262,9 +289,15 @@ fn show(text: &str, phase: Phase) {
 /// A progress line of the run: on the bar (in its state's color), in the
 /// command log, and in app.log.
 fn progress(line: &str) {
+    if let Some((count, next)) = barlogic::queue_of(line) {
+        // The words stay on the bar; the log keeps only how many wait.
+        log(&format!("queue: {count} waiting"));
+        super::bar::next(&barlogic::next_line(count, next, i18n::arabic()));
+        return;
+    }
     log(line);
     remember(line);
-    if let Some(text) = app::overlay_line(line) {
+    if let Some(text) = app::bar_line(line, i18n::arabic()) {
         let phase = barlogic::phase_of(line).unwrap_or(Phase::Thinking);
         show(&text, phase);
     } else if let Some(phase) = barlogic::phase_of(line) {
@@ -320,6 +353,7 @@ right-click it and choose Quit, then start Windolive again.",
         return 0;
     }
     log(&format!("Windolive app {}", env!("CARGO_PKG_VERSION")));
+    super::cmdlog::start_history(env!("CARGO_PKG_VERSION"));
     TRACE.store(env("WINDOLIVE_APP_TRACE").as_deref() == Some("1"), Ordering::Relaxed);
     // No console: a panic's message goes to the log instead.
     std::panic::set_hook(Box::new(|info| log(&format!("panic: {info}"))));
@@ -337,7 +371,10 @@ right-click it and choose Quit, then start Windolive again.",
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             let dialogs = UI.with(|ui| ui.borrow().as_ref().map(|u| [u.ask, u.settings.window]));
             if let Some(dialogs) = dialogs
-                && dialogs.iter().any(|d| IsDialogMessageW(*d, &msg).as_bool())
+                && dialogs
+                    .into_iter()
+                    .chain(super::lessons::window())
+                    .any(|d| IsDialogMessageW(d, &msg).as_bool())
             {
                 continue;
             }
@@ -446,6 +483,7 @@ fn start() -> Result<(), String> {
         super::bar::state(|s| s.silent = first.silent);
         let settings = look::create(instance, &version_label())?;
         super::cmdlog::create(instance)?;
+        super::lessons::create(instance)?;
         super::tour::create(instance)?;
         super::tour::notify(main);
         // 0.7.0, once: the planner becomes the strong model (split brain).
@@ -469,6 +507,9 @@ fn start() -> Result<(), String> {
         let shots = std::env::var_os("WINDOLIVE_APP_SHOTS").is_some();
         if !shots {
             let _ = jobs.send(Job::Warm);
+            // Listens for the browser extension from the start: it asks for the app
+            // every half minute, so the page is known by the first request.
+            crate::win::listen_for_pages();
             start_update_checks();
             prepare_speech(false);
         }
@@ -772,6 +813,27 @@ fn submit(request: Request) {
         return;
     }
     if BUSY.load(Ordering::SeqCst) {
+        // A typed request while another runs waits its turn (each is a run
+        // of its own; in a conversation the brain keeps the line).
+        if let Request::Text(text) = &request
+            && RUNNING.load(Ordering::SeqCst)
+            && let Ok(mut waiting) = TYPED_NEXT.lock()
+        {
+            match waiting.push(text) {
+                Ok(_) => {
+                    log(&format!("queue: a typed request waits ({} waiting)", waiting.len()));
+                    super::bar::next(&waiting.line(i18n::arabic()));
+                }
+                Err(_) => {
+                    show(
+                        "Too many requests are waiting. Wait for one to finish, or press Esc twice to stop them all.",
+                        Phase::Problem,
+                    );
+                    hide_later(4000);
+                }
+            }
+            return;
+        }
         show(
             "Still working on the last task. Press Esc twice to stop it.",
             Phase::Problem,
@@ -788,6 +850,44 @@ fn submit(request: Request) {
             let _ = ui.jobs.send(Job::Run(request, drive));
         }
     });
+}
+
+/// `window teach`, from the brain: teach mode starts when this task (or
+/// conversation) is over, so nothing else moves the mouse or talks.
+pub fn teach_next(name: &str) -> Result<&'static str, String> {
+    if MAIN.get().is_none() {
+        return Err("teach: only the Windolive app can watch a job".into());
+    }
+    *TEACH_AFTER.lock().map_err(|_| "teach: busy")? = Some(name.trim().to_string());
+    if LIVE_ON.load(Ordering::SeqCst) {
+        LIVE_AGAIN.store(true, Ordering::SeqCst);
+        LIVE_STOP.store(true, Ordering::SeqCst);
+    }
+    Ok("teach")
+}
+
+/// Teach mode, once nothing runs: at once when the job has a name.
+fn teach_now(name: String) {
+    if name.is_empty() {
+        ASK_TEACH.store(true, Ordering::SeqCst);
+        show(
+            "Name the job you will show me (e.g. weekly ads report), then press Enter.",
+            Phase::Teaching,
+        );
+        open_ask();
+    } else {
+        start_teach(name);
+    }
+}
+
+/// The lesson is over (or was not started): back to the conversation it
+/// was asked for in, if any.
+fn after_teaching() {
+    if LIVE_AGAIN.swap(false, Ordering::SeqCst)
+        && let app::Talk::Live(provider) = with_env(|e| app::talk(&load_settings(), e))
+    {
+        live_start(provider);
+    }
 }
 
 fn hide_later(ms: u32) {
@@ -826,6 +926,71 @@ fn say_into_live(t: Typed) {
     }
 }
 
+/// Where the request marked "it got me wrong" starts in the command log,
+/// until it is written down; NONE_MISSED when none waits.
+static MISSED_AT: AtomicUsize = AtomicUsize::new(NONE_MISSED);
+static MISSED_DONE: AtomicUsize = AtomicUsize::new(NONE_MISSED);
+const NONE_MISSED: usize = usize::MAX;
+const MISSED_AFTER_MS: u32 = 2500;
+
+/// Tell the brain's door what the app did by itself. Never waited for by the
+/// window: a brain that is not running yet has nothing to be told.
+fn tell_door(entry: Entry) {
+    let Some(home) = std::env::var_os("USERPROFILE").map(PathBuf::from) else {
+        return;
+    };
+    let Some(port) = door::port_of(app::brain_url()) else {
+        return;
+    };
+    if let Err(e) = door::tell(&door::control_file(&home, port), entry) {
+        log(&format!("door: {} not told ({e})", entry.name()));
+    }
+}
+
+/// Write the marked request down now (its timer, a new mark, or quitting).
+fn keep_missed() {
+    let at = MISSED_AT.swap(NONE_MISSED, Ordering::SeqCst);
+    if at == NONE_MISSED {
+        return;
+    }
+    let Some(one) = super::cmdlog::request_at(at) else {
+        return;
+    };
+    MISSED_DONE.store(at, Ordering::SeqCst);
+    match crate::missed::save(&missed_path(), &super::cmdlog::today(), &one) {
+        Ok(n) => {
+            log(&format!("got me wrong: {n} kept on this PC"));
+            std::thread::spawn(|| tell_door(Entry::Missed));
+        }
+        Err(e) => log(&e),
+    }
+}
+
+/// «آخر المشاكل»: how many requests were marked "it got me wrong".
+pub fn missed_count() -> usize {
+    crate::missed::count(&crate::missed::read(&missed_path()))
+}
+
+/// «آخر المشاكل»: the marked requests go to the clipboard (never sent).
+pub fn missed_copy(over: HWND) {
+    keep_missed();
+    let s = load_settings();
+    let all = crate::missed::read(&missed_path());
+    let report = crate::missed::report(&all, env!("CARGO_PKG_VERSION"), s.model.as_deref().unwrap_or("auto"));
+    super::cmdlog::copy(over, &report);
+}
+
+/// «آخر المشاكل»: the marked requests are deleted from this PC.
+pub fn missed_clear() -> bool {
+    match std::fs::remove_file(missed_path()) {
+        Ok(()) => true,
+        Err(e) => {
+            log(&format!("got me wrong: could not delete the list: {e}"));
+            false
+        }
+    }
+}
+
 fn missed_path() -> PathBuf {
     log_path().with_file_name("missed.txt")
 }
@@ -834,12 +999,23 @@ fn missed_path() -> PathBuf {
 /// (never sent anywhere), it does not run that way again, and the person is
 /// asked for it in other words.
 fn got_me_wrong() {
-    let Some(one) = super::cmdlog::last_request() else {
+    let Some(at) = super::cmdlog::last_start() else {
         return;
     };
-    match crate::missed::save(&missed_path(), &super::cmdlog::today(), &one) {
-        Ok(n) => log(&format!("got me wrong: {n} kept on this PC")),
-        Err(e) => log(&e),
+    // Written down a moment later, with the step it is about: the button is
+    // often pressed before that step has come back.
+    // Pressed twice for one request: still one record.
+    if MISSED_AT.load(Ordering::SeqCst) != at {
+        keep_missed();
+    }
+    if MISSED_DONE.load(Ordering::SeqCst) != at {
+        MISSED_AT.store(at, Ordering::SeqCst);
+    }
+    if let Some(&main) = MAIN.get() {
+        // SAFETY: a timer on our own window.
+        unsafe {
+            SetTimer(Some(HWND(main as _)), TIMER_MISSED, MISSED_AFTER_MS, None);
+        }
     }
     let again = "Noted, on this PC only. Say it another way, or type it.";
     if LIVE_ON.load(Ordering::SeqCst) {
@@ -870,6 +1046,10 @@ fn copy_missed(hwnd: HWND) {
 
 /// The talk shortcut, pressed or clicked on the bar's microphone.
 fn talk_pressed(hwnd: HWND) {
+    if super::teach::recording() {
+        super::teach::stop(); // the job was shown
+        return;
+    }
     if LIVE_ON.load(Ordering::SeqCst) {
         // Pressed again: end the conversation.
         LIVE_STOP.store(true, Ordering::SeqCst);
@@ -913,6 +1093,16 @@ fn bar_button(hwnd: HWND, b: barlogic::Button) {
     use barlogic::Button;
     log(&format!("bar button: {b:?}"));
     let live = LIVE_ON.load(Ordering::SeqCst);
+    if super::teach::recording() {
+        match b {
+            Button::Stop => super::teach::stop(),
+            Button::End => super::teach::cancel(),
+            Button::Mic => super::teach::pause(),
+            Button::Missed => super::teach::undo(),
+            Button::Voice | Button::Type => {}
+        }
+        return;
+    }
     match b {
         Button::Mic if live => {
             let muted = !MUTED.load(Ordering::SeqCst);
@@ -964,6 +1154,7 @@ fn bar_button(hwnd: HWND, b: barlogic::Button) {
                 // Esc twice: lets go of every key and button at once.
                 super::monitor::stop_task();
                 LIVE_STOP.store(true, Ordering::SeqCst);
+                RUN_STOPPED.store(true, Ordering::SeqCst); // what waits is dropped too
                 show("Stopping now…", Phase::Problem);
             }
         }
@@ -971,8 +1162,8 @@ fn bar_button(hwnd: HWND, b: barlogic::Button) {
             if recording() {
                 cancel_recording(hwnd);
                 show_ask();
-            } else if live || !BUSY.load(Ordering::SeqCst) {
-                show_ask();
+            } else if live || !BUSY.load(Ordering::SeqCst) || RUNNING.load(Ordering::SeqCst) {
+                show_ask(); // while a request runs, the next one waits its turn
             }
         }
         Button::End => {
@@ -1052,15 +1243,18 @@ fn menu(hwnd: HWND) {
     // SAFETY: a menu of this thread, destroyed after use.
     unsafe {
         let Ok(menu) = CreatePopupMenu() else { return };
+        // Five entries (0.9.11): everything else is in Settings, under More.
         let _ = AppendMenuW(menu, MF_STRING, ID_TYPE, PCWSTR(wide(&tr("Type a request…")).as_ptr()));
-        let flags = if drive { MF_STRING | MF_CHECKED } else { MF_STRING };
-        let _ = AppendMenuW(
-            menu,
-            flags,
-            ID_DRIVE,
-            PCWSTR(wide(&tr("Real control (mouse and keyboard)")).as_ptr()),
-        );
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+        if !drive {
+            // Preview only: nothing is clicked or typed until this is on. Shown
+            // only while it is off, so the person is never left wondering.
+            let _ = AppendMenuW(
+                menu,
+                MF_STRING,
+                ID_DRIVE,
+                PCWSTR(wide(&tr("Real control (mouse and keyboard)")).as_ptr()),
+            );
+        }
         if super::teach::recording() {
             let _ = AppendMenuW(
                 menu,
@@ -1076,36 +1270,13 @@ fn menu(hwnd: HWND) {
                 PCWSTR(wide(&tr("Teach a job (watch me do it once)…")).as_ptr()),
             );
         }
-        let _ = AppendMenuW(
-            menu,
-            MF_STRING,
-            ID_MEMORY,
-            PCWSTR(wide(&tr("What Windolive remembers…")).as_ptr()),
-        );
-        let _ = AppendMenuW(menu, MF_STRING, ID_CMDLOG, PCWSTR(wide(&tr("Command log…")).as_ptr()));
-        let missed = crate::missed::count(&crate::missed::read(&missed_path()));
-        if missed > 0 {
-            let copy = wide(&tr(&format!("Copy what it got wrong ({missed})")));
-            let _ = AppendMenuW(menu, MF_STRING, ID_MISSED_COPY, PCWSTR(copy.as_ptr()));
-            let clear = wide(&tr("Delete what it got wrong"));
-            let _ = AppendMenuW(menu, MF_STRING, ID_MISSED_CLEAR, PCWSTR(clear.as_ptr()));
-        }
+        let _ = AppendMenuW(menu, MF_STRING, ID_LESSONS, PCWSTR(wide(&tr("My lessons…")).as_ptr()));
+        let _ = AppendMenuW(menu, MF_STRING, ID_SETTINGS, PCWSTR(wide(&tr("Settings…")).as_ptr()));
         if let Some(v) = pending_version() {
+            // A newer version is waiting: one press away, only then.
             let label = wide(&tr(&format!("Update now to {v}")));
             let _ = AppendMenuW(menu, MF_STRING, ID_UPDATE, PCWSTR(label.as_ptr()));
-        } else {
-            let label = wide(&tr("Check for updates now"));
-            let _ = AppendMenuW(menu, MF_STRING, ID_CHECK_UPDATE, PCWSTR(label.as_ptr()));
         }
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-        let _ = AppendMenuW(
-            menu,
-            MF_STRING,
-            ID_SETTINGS,
-            PCWSTR(wide(&tr("Settings (key, model, shortcut)…")).as_ptr()),
-        );
-        let _ = AppendMenuW(menu, MF_STRING, ID_TOUR, PCWSTR(wide(&tr("Welcome tour")).as_ptr()));
-        let _ = AppendMenuW(menu, MF_STRING, ID_LOG, PCWSTR(wide(&tr("Open the log")).as_ptr()));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
         let _ = AppendMenuW(menu, MF_STRING, ID_QUIT, PCWSTR(wide(&tr("Quit Windolive")).as_ptr()));
         let mut at = POINT::default();
@@ -1130,17 +1301,16 @@ fn command(hwnd: HWND, id: usize) {
                 );
                 hide_later(4000);
             } else {
-                ASK_TEACH.store(true, Ordering::SeqCst);
-                show(
-                    "Name the job you will show me (e.g. weekly ads report), then press Enter.",
-                    Phase::Thinking,
-                );
-                open_ask();
+                teach_now(String::new());
             }
         }
         ID_MEMORY => open_memory(),
         ID_CMDLOG => open_command_log(),
-        ID_MISSED_COPY => copy_missed(hwnd),
+        ID_LESSONS => super::lessons::open(lessons_on_disk()),
+        ID_MISSED_COPY => {
+            keep_missed();
+            copy_missed(hwnd)
+        }
         ID_MISSED_CLEAR => {
             if let Err(e) = std::fs::remove_file(missed_path()) {
                 log(&format!("got me wrong: could not delete the list: {e}"));
@@ -1195,13 +1365,7 @@ fn command(hwnd: HWND, id: usize) {
             }
         }
         ID_SETTINGS => show_settings(),
-        ID_LOG => {
-            let path = wide(&log_path().to_string_lossy());
-            // SAFETY: strings live for the call.
-            unsafe {
-                ShellExecuteW(None, w!("open"), PCWSTR(path.as_ptr()), None, None, SW_SHOWNORMAL);
-            }
-        }
+        ID_LOG => open_problems(),
         ID_QUIT => match crate::stop::on_quit(BUSY.load(Ordering::SeqCst)) {
             crate::stop::Quit::Now => {
                 // SAFETY: our own window.
@@ -1329,16 +1493,56 @@ fn live_start(provider: Option<String>) {
         s.live = true;
         s.muted = false;
     });
+    TAKEN_BACK.store(false, Ordering::SeqCst);
     show("Connecting the live conversation…", Phase::Listening);
+    // The microphone opens now, next to the connection and not after it.
+    let voice = Voice::open(
+        Box::new(|| {
+            let audio = DeskAudio::open()?;
+            if live_wanted() {
+                show("I can hear you, go ahead. Still connecting…", Phase::Listening);
+            }
+            Ok(Box::new(audio) as _)
+        }),
+        Box::new(live_wanted),
+    );
+    let voice = match voice {
+        Ok(voice) => voice,
+        Err(e) => return live_over(&Err(e)),
+    };
     UI.with(|ui| {
         if let Some(ui) = ui.borrow().as_ref() {
             // SAFETY: a timer on our own window.
             unsafe {
                 let _ = KillTimer(Some(ui.main), TIMER_HIDE);
             }
-            let _ = ui.jobs.send(Job::Live(provider, drive));
+            let _ = ui.jobs.send(Job::Live(provider, drive, voice));
         }
     });
+}
+
+/// The person has not ended the conversation.
+fn live_wanted() -> bool {
+    !LIVE_STOP.load(Ordering::SeqCst)
+}
+
+/// The conversation is over, or never started: the bar says how it went.
+fn live_over(result: &Result<(), String>) {
+    LIVE_ON.store(false, Ordering::SeqCst);
+    let (text, phase) = match result {
+        Ok(()) => ("Conversation ended".to_string(), Phase::Done),
+        Err(e) => (
+            app::fit(&app::plain_problem(e.lines().next().unwrap_or("Live mode stopped"))),
+            Phase::Problem,
+        ),
+    };
+    show(&text, phase);
+    if let Some(&main) = MAIN.get() {
+        // SAFETY: posting to our own window.
+        unsafe {
+            let _ = PostMessageW(Some(HWND(main as _)), WM_DONE, WPARAM(0), LPARAM(0));
+        }
+    }
 }
 
 fn talk_tick(hwnd: HWND) {
@@ -1378,11 +1582,12 @@ fn talk_tick(hwnd: HWND) {
     }
     // Speech ends when Space goes up; a modifier still down only delays the send.
     UI.with(|ui| {
-        if let Some(rec) = ui.borrow_mut().as_mut().and_then(|ui| ui.recorder.as_mut()) {
-            if !space && !rec.space_up {
-                rec.space_up = true;
-                rec.stop_capture();
-            }
+        if let Some(rec) = ui.borrow_mut().as_mut().and_then(|ui| ui.recorder.as_mut())
+            && !space
+            && !rec.space_up
+        {
+            rec.space_up = true;
+            rec.stop_capture();
         }
     });
     let finished = UI.with(|ui| {
@@ -1455,6 +1660,14 @@ fn main_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRES
             }
             LRESULT(0)
         }
+        WM_TIMER if wparam.0 == TIMER_MISSED => {
+            // SAFETY: our own timer.
+            unsafe {
+                let _ = KillTimer(Some(hwnd), TIMER_MISSED);
+            }
+            keep_missed();
+            LRESULT(0)
+        }
         WM_TIMER if wparam.0 == TIMER_HIDE => {
             // SAFETY: our own timer.
             unsafe {
@@ -1515,6 +1728,19 @@ fn main_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRES
             show_settings();
             LRESULT(0)
         }
+        WM_LESSONS => {
+            match wparam.0 {
+                1 => show_settings(),
+                2 => open_memory(),
+                3 => open_problems(),
+                _ => super::lessons::open(lessons_on_disk()),
+            }
+            LRESULT(0)
+        }
+        WM_TAUGHT => {
+            after_teaching();
+            LRESULT(0)
+        }
         WM_HIDE_LATER => {
             hide_later(wparam.0 as u32);
             LRESULT(0)
@@ -1522,6 +1748,31 @@ fn main_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRES
         WM_DONE => {
             BUSY.store(false, Ordering::SeqCst);
             super::monitor::stop_used_up();
+            // What waited in a conversation ended with it; a typed request
+            // that waited for a run starts now, unless that run was stopped.
+            let stopped = RUN_STOPPED.swap(false, Ordering::SeqCst) || QUIT_AFTER_TASK.load(Ordering::SeqCst);
+            let next = TYPED_NEXT.lock().ok().and_then(|mut waiting| {
+                if stopped {
+                    let n = waiting.clear();
+                    if n > 0 {
+                        log(&format!("queue: {n} waiting request(s) dropped (stopped)"));
+                    }
+                    None
+                } else {
+                    waiting.pop()
+                }
+            });
+            super::bar::next(&TYPED_NEXT.lock().map(|w| w.line(i18n::arabic())).unwrap_or_default());
+            if let Some(text) = next
+                && TEACH_AFTER.lock().map(|t| t.is_none()).unwrap_or(true)
+            {
+                super::bar::state(|s| {
+                    s.live = false;
+                    s.muted = false;
+                });
+                submit(Request::Text(text));
+                return LRESULT(0);
+            }
             super::bar::state(|s| {
                 s.busy = false;
                 s.live = false;
@@ -1529,6 +1780,13 @@ fn main_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRES
             });
             MUTED.store(false, Ordering::SeqCst);
             super::bar::talking(false);
+            let lesson = TEACH_AFTER.lock().ok().and_then(|mut t| t.take());
+            if let Some(name) = lesson
+                && !QUIT_AFTER_TASK.load(Ordering::SeqCst)
+            {
+                teach_now(name);
+                return LRESULT(0);
+            }
             if TYPE_AFTER.swap(false, Ordering::SeqCst) && !QUIT_AFTER_TASK.load(Ordering::SeqCst) {
                 show_ask();
             }
@@ -1562,7 +1820,10 @@ fn main_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRES
             LRESULT(0)
         }
         WM_DESTROY => {
+            keep_missed();
             tray(NIM_DELETE, false);
+            // A video that is not finished cannot be played.
+            let _ = super::film::stop();
             // SAFETY: our own hotkey.
             unsafe {
                 let _ = UnregisterHotKey(Some(hwnd), HOTKEY_ID);
@@ -1601,6 +1862,7 @@ fn ask_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESU
                     if text.is_empty() {
                         show("Nothing to teach without a name.", Phase::Problem);
                         hide_later(4000);
+                        after_teaching();
                     } else {
                         start_teach(text);
                     }
@@ -1615,6 +1877,7 @@ fn ask_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESU
             unsafe {
                 let _ = ShowWindow(hwnd, SW_HIDE);
             }
+            no_lesson();
             LRESULT(0)
         }
         WM_CLOSE => {
@@ -1622,6 +1885,7 @@ fn ask_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESU
             unsafe {
                 let _ = ShowWindow(hwnd, SW_HIDE);
             }
+            no_lesson();
             LRESULT(0)
         }
         // SAFETY: default handling.
@@ -1645,7 +1909,10 @@ fn worker(rx: Receiver<Job>) {
                 }
                 brain = None; // dropping our brain stops it
                 match ensure_brain(&exe, &mut brain) {
-                    Ok(b) => log(&format!("brain: ready at {}", b.url)),
+                    Ok(b) => {
+                        log(&format!("brain: ready at {}", b.url));
+                        tell_door(Entry::Settings);
+                    }
                     Err(e) => log(&format!("brain: {e}")),
                 }
                 continue;
@@ -1663,8 +1930,11 @@ fn worker(rx: Receiver<Job>) {
                 continue;
             }
             Job::Run(request, drive) => (request, drive),
-            Job::Live(provider, drive) => {
-                let result = ensure_brain(&exe, &mut brain).and_then(|ensured| run_live(ensured, provider, drive));
+            Job::Live(provider, drive, voice) => {
+                let result = match reach_brain(&exe, &mut brain, Arc::new(live_wanted)) {
+                    Err(_) if !live_wanted() => Ok(()), // ended while the brain was waited for
+                    reached => reached.and_then(|(url, brain)| run_live(&url, brain, provider, drive, voice)),
+                };
                 LIVE_ON.store(false, Ordering::SeqCst);
                 if let Some(b) = brain.as_ref().and_then(|b| b.started.as_ref()) {
                     for t in b.take_timings() {
@@ -1680,39 +1950,39 @@ fn worker(rx: Receiver<Job>) {
                         brain = None;
                     }
                 }
-                let (text, phase) = match &result {
-                    Ok(()) => ("Conversation ended".to_string(), Phase::Done),
-                    Err(e) => (
-                        app::fit(&app::plain_problem(e.lines().next().unwrap_or("Live mode stopped"))),
-                        Phase::Problem,
-                    ),
-                };
-                show(&text, phase);
-                if let Some(&main) = MAIN.get() {
-                    // SAFETY: posting to our own window.
-                    unsafe {
-                        let _ = PostMessageW(Some(HWND(main as _)), WM_DONE, WPARAM(0), LPARAM(0));
-                    }
-                }
+                live_over(&result);
                 continue;
             }
         };
         TAKEN_BACK.store(false, Ordering::SeqCst);
-        let result = ensure_brain(&exe, &mut brain).and_then(|ensured| {
-            let a = app::args(&ensured.url, request, drive);
+        RUNNING.store(true, Ordering::SeqCst);
+        super::bar::state(|s| s.running = true);
+        let wanted = Arc::new(|| !super::monitor::stop_waits());
+        let result = reach_brain(&exe, &mut brain, wanted).and_then(|(url, brain)| {
+            let a = app::args(&url, request, drive);
             let gate = Gate::new(consent::default_path(), false, Box::new(ask_consent));
             let confirmer = confirmer();
             let progress: Box<dyn FnMut(String)> = Box::new(|line: String| progress(&line));
             crate::run_on_desktop(
                 &a,
-                ensured.owner_token.clone(),
+                brain,
                 gate,
                 Some(confirmer),
                 Some(progress),
                 WRONG.swap(false, Ordering::SeqCst),
-                |line| log(&line),
+                |line| {
+                    if line.starts_with("stopped:") {
+                        RUN_STOPPED.store(true, Ordering::SeqCst); // Esc twice
+                    }
+                    log(&line)
+                },
             )
         });
+        RUNNING.store(false, Ordering::SeqCst);
+        super::bar::state(|s| s.running = false);
+        if matches!(&result, Err(e) if e.starts_with("task stopped")) {
+            RUN_STOPPED.store(true, Ordering::SeqCst); // the person took over, or said stop
+        }
         if let Err(e) = &result {
             log(&format!("error: {e}"));
             // A brain that died is started again on the next request.
@@ -1760,6 +2030,12 @@ fn confirmer() -> windolive_client_core::session::Confirmer {
 /// The brain is not waiting for the answer to the question on screen any
 /// more (the user said "stop"): the question goes away, as a no.
 static TAKEN_BACK: AtomicBool = AtomicBool::new(false);
+/// A typed or spoken request runs (not a conversation, teaching or an update).
+static RUNNING: AtomicBool = AtomicBool::new(false);
+/// That run was stopped by the person: what waited for it is dropped.
+static RUN_STOPPED: AtomicBool = AtomicBool::new(false);
+/// Typed requests that wait for the run to end (`barlogic::Pending`).
+static TYPED_NEXT: Mutex<barlogic::Pending> = Mutex::new(barlogic::Pending(std::collections::VecDeque::new()));
 
 /// The microphone and the speaker of a Live conversation, on the voice
 /// lane's own thread: no command and no dialog makes the voice wait.
@@ -1767,18 +2043,47 @@ struct DeskAudio {
     recorder: Recorder,
     player: Option<super::audio::Player>,
     cushion: app::Cushion,
+    /// Takes the agent's voice out of the microphone's sound. None: it
+    /// failed, and `gate` tells the two apart by loudness, as before 0.9.19.
+    echo: Option<Echo>,
+    levels: Levels,
     gate: app::MicGate,
 }
 
 impl DeskAudio {
     fn open() -> Result<DeskAudio, String> {
-        let player = super::audio::Player::open().map_err(|e| log(&e)).ok();
+        // The microphone first: the person is talking already.
+        let recorder = Recorder::start()?;
         Ok(DeskAudio {
-            recorder: Recorder::start()?,
-            player,
+            recorder,
+            player: super::audio::Player::open().map_err(|e| log(&e)).ok(),
             cushion: app::Cushion::default(),
+            echo: Some(Echo::new(Instant::now())),
+            levels: Levels::default(),
             gate: app::MicGate::default(),
         })
+    }
+
+    /// The microphone's sound without the agent's voice; None when the echo
+    /// canceller is out.
+    fn without_echo(&mut self, pcm: &[u8], talking: bool, now: Instant) -> Option<Vec<u8>> {
+        match self.echo.as_mut()?.hears(pcm, now) {
+            Ok(clean) => {
+                if talking {
+                    self.levels.add(pcm, &clean);
+                } else if let Some(line) = self.levels.line() {
+                    log(&line);
+                }
+                Some(clean)
+            }
+            Err(e) => {
+                log(&format!(
+                    "microphone: {e}; while the agent talks only a loud voice is heard"
+                ));
+                self.echo = None;
+                None
+            }
+        }
     }
 }
 
@@ -1794,24 +2099,39 @@ impl windolive_client_core::lane::LiveAudio for DeskAudio {
         }
         let mut talking = false;
         if let Some(p) = &mut self.player {
-            let playing = p.playing();
-            if let Some(pcm) = self.cushion.ready(playing, now) {
-                p.play(&pcm);
+            if let Some(pcm) = self.cushion.ready(p.playing(), now) {
+                p.say(&pcm);
             }
-            talking = playing || self.cushion.holds() || p.playing();
+            for given in p.keep_on() {
+                if let Some(echo) = &mut self.echo {
+                    echo.plays(&given.pcm, given.afresh, now);
+                }
+            }
+            talking = self.cushion.holds() || p.playing();
         }
         super::bar::talking(talking);
         let pcm = self.recorder.drain();
         if self.recorder.silent_too_long() {
             show(app::MIC_SILENT, Phase::Problem);
         }
+        // Also while muted: the canceller stays in step with the speaker.
+        let clean = self.without_echo(&pcm, talking, now);
         if MUTED.load(Ordering::SeqCst) {
             // Muted on the bar: the live model hears silence, not nothing,
             // so its stream keeps its timing.
             return vec![0u8; pcm.len()];
         }
         let deaf = super::ask::just_opened(Duration::from_millis(1500));
+        if let Some(clean) = clean {
+            // Everything is sent, and the live model hears for itself when
+            // the person breaks in. Windows' ding for our own question is not
+            // the person: silence instead.
+            return if talking && deaf { vec![0u8; clean.len()] } else { clean };
+        }
         let heard = self.gate.chunk(pcm, talking, deaf, now);
+        if !talking && let Some(line) = self.gate.unsent_line() {
+            log(&line);
+        }
         if heard.barge_in {
             self.flush();
         }
@@ -1826,7 +2146,7 @@ impl windolive_client_core::lane::LiveAudio for DeskAudio {
         if let Some(p) = &mut self.player {
             let playing = p.playing();
             if let Some(pcm) = self.cushion.push(pcm, playing, Instant::now()) {
-                p.play(&pcm);
+                p.say(&pcm);
             }
         }
     }
@@ -1839,14 +2159,17 @@ impl windolive_client_core::lane::LiveAudio for DeskAudio {
     }
 }
 
-/// One Live conversation on the worker thread: the microphone streams to
-/// the brain's live model, its voice plays on the speakers, the bar shows
+/// One Live conversation on the worker thread: the microphone (open since
+/// the shortcut) streams to the brain's live model, its voice plays on the speakers, the bar shows
 /// the conversation, and real control follows the Settings choice.
-fn run_live(ensured: &crate::brain::Ensured, provider: Option<String>, drive: bool) -> Result<(), String> {
-    // No microphone, or one Windows blocks: said at once, before the person
-    // is asked to share the screen for a talk that cannot start.
-    drop(Recorder::start()?);
-    let mut a = app::args(&ensured.url, Request::Text(String::new()), drive);
+fn run_live(
+    url: &str,
+    brain: crate::Reached,
+    provider: Option<String>,
+    drive: bool,
+    voice: Voice,
+) -> Result<(), String> {
+    let mut a = app::args(url, Request::Text(String::new()), drive);
     a.text = None;
     let gate = Gate::new(consent::default_path(), false, Box::new(ask_consent));
     let hotkey = hotkey_label().to_string();
@@ -1858,23 +2181,16 @@ fn run_live(ensured: &crate::brain::Ensured, provider: Option<String>, drive: bo
             progress(&line);
         }
     });
-    TAKEN_BACK.store(false, Ordering::SeqCst);
     let live = windolive_client_core::runner::LiveHooks {
         provider,
         speak: true,
-        audio: Box::new(|| Ok(Box::new(DeskAudio::open()?) as _)),
-        keep_going: Box::new(|| !LIVE_STOP.load(Ordering::SeqCst)),
+        voice,
+        keep_going: Box::new(live_wanted),
         typed: Box::new(|| TYPED.lock().ok()?.pop_front()),
     };
-    crate::live_on_desktop(
-        &a,
-        ensured.owner_token.clone(),
-        gate,
-        Some(confirmer()),
-        Some(progress),
-        live,
-        |line| log(&line),
-    )
+    crate::live_on_desktop(&a, brain, gate, Some(confirmer()), Some(progress), live, |line| {
+        log(&line)
+    })
 }
 
 /// What a brain this user's Windolive starts goes by, the app's and the
@@ -1924,23 +2240,49 @@ fn ensure_brain<'a>(
     brain: &'a mut Option<crate::brain::Ensured>,
 ) -> Result<&'a crate::brain::Ensured, String> {
     if brain.is_none() {
-        let extra = brain_env(&|line| log(line));
-        if BUSY.load(Ordering::SeqCst) {
-            show(
-                "Starting the Windolive brain (the first start can take a minute)…",
-                Phase::Thinking,
-            );
-        }
-        let ensured = crate::brain::ensure_for_app(app::brain_url(), exe, crate::brain::START_WAIT, &extra)?;
-        BRAIN_PID.store(ensured.started.as_ref().map_or(0, |b| b.pid()), Ordering::SeqCst);
-        if let Some(b) = &ensured.started {
-            for note in b.notes() {
-                log(&format!("brain: {note}"));
-            }
-        }
-        *brain = Some(ensured);
+        *brain = Some(start_brain(exe)?);
     }
     Ok(brain.as_ref().expect("set above"))
+}
+
+fn start_brain(exe: &std::path::Path) -> Result<crate::brain::Ensured, String> {
+    let extra = brain_env(&|line| log(line));
+    if BUSY.load(Ordering::SeqCst) {
+        show(
+            "Starting the Windolive brain (the first start can take a minute)…",
+            Phase::Thinking,
+        );
+    }
+    let ensured = crate::brain::ensure_for_app(app::brain_url(), exe, crate::brain::START_WAIT, &extra)?;
+    BRAIN_PID.store(ensured.started.as_ref().map_or(0, |b| b.pid()), Ordering::SeqCst);
+    if let Some(b) = &ensured.started {
+        for note in b.notes() {
+            log(&format!("brain: {note}"));
+        }
+    }
+    Ok(ensured)
+}
+
+/// The brain with a connection to it, for one request or conversation: a
+/// brain of ours that does not answer is started again, once. Its address,
+/// and what the run needs of it.
+fn reach_brain(
+    exe: &std::path::Path,
+    brain: &mut Option<crate::brain::Ensured>,
+    wanted: Wanted,
+) -> Result<(String, crate::Reached), String> {
+    let (ensured, link) = crate::brain::answering(
+        brain,
+        &mut || start_brain(exe),
+        &mut |url| windolive_client_core::runner::reach(url, wanted.clone()),
+        &log,
+    )?;
+    let reached = crate::Reached {
+        owner_token: ensured.owner_token.clone(),
+        link: Some(link),
+        wanted: wanted.clone(),
+    };
+    Ok((ensured.url.clone(), reached))
 }
 
 /// The consent question as a dialog. Answers "y" or "n" as the terminal would.
@@ -1975,7 +2317,8 @@ struct Recorder {
 /// Keys up sooner than this after the press: a tap, not a hold.
 const TAP: Duration = Duration::from_millis(450);
 
-const BUFFERS: usize = 10;
+/// 3 s: nothing said is lost while the speaker opens after the microphone.
+const BUFFERS: usize = 30;
 const BUFFER_BYTES: usize = 4800; // 100 ms
 
 impl Recorder {
@@ -2651,6 +2994,7 @@ fn rebuild_settings() {
     }
     look::show_page(page);
     super::cmdlog::relabel();
+    super::lessons::relabel();
     tray(NIM_MODIFY, false);
 }
 
@@ -2680,6 +3024,18 @@ fn settings_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> 
         }
         WM_COMMAND if id == ID_S_CMDLOG => {
             open_command_log();
+            LRESULT(0)
+        }
+        WM_COMMAND if id == ID_S_MEMORY => {
+            open_memory();
+            LRESULT(0)
+        }
+        WM_COMMAND if id == ID_S_PROBLEMS => {
+            open_problems();
+            LRESULT(0)
+        }
+        WM_COMMAND if id == ID_S_UPDATE => {
+            check_updates_now();
             LRESULT(0)
         }
         WM_COMMAND if id == IDOK.0 => {
@@ -2768,7 +3124,7 @@ fn take_shots(dir: &std::path::Path) {
             }
         }
     };
-    for (lang, pages) in [(true, &[0usize, 1, 2, 3, 4][..]), (false, &[0, 3][..])] {
+    for (lang, pages) in [(true, &[0usize, 1, 2, 3, 4, 5][..]), (false, &[0, 3][..])] {
         i18n::set_arabic(lang);
         rebuild_settings();
         show_settings();
@@ -2813,6 +3169,34 @@ fn take_shots(dir: &std::path::Path) {
         }
         show("Typing: مرحبا", Phase::Acting);
         shot(bar(), 16, "bar-working");
+        // Two more requests wait their turn.
+        super::bar::next(&barlogic::next_line(2, "افتح الوورد", true));
+        shot(bar(), 16, "bar-next");
+        super::bar::next("");
+        super::bar::state(|s| {
+            *s = barlogic::State {
+                teaching: true,
+                ..Default::default()
+            }
+        });
+        let mut watch = super::teach::Watch {
+            steps: 3,
+            last: Some("type \"مرحبا\"".into()),
+            paused: false,
+        };
+        teach_shows(&watch);
+        shot(bar(), 16, "bar-teaching");
+        watch.paused = true;
+        teach_shows(&watch);
+        shot(bar(), 16, "bar-teaching-paused");
+        super::bar::state(|s| {
+            *s = barlogic::State {
+                live: true,
+                busy: true,
+                ..Default::default()
+            }
+        });
+        show("Typing: مرحبا", Phase::Acting);
         let around = windows::Win32::Foundation::RECT {
             left: 420 - 70,
             top: 300 - 70,
@@ -2895,6 +3279,138 @@ fn take_shots(dir: &std::path::Path) {
             }
             hide(super::tour::window());
         }
+        {
+            use crate::lessons::{Lesson, What};
+            let shown = |name: &str, steps: &[&str]| Lesson {
+                name: name.into(),
+                what: What::Shown(steps.iter().map(|s| s.to_string()).collect()),
+            };
+            let samples = vec![
+                shown(
+                    "تقرير الإعلانات",
+                    &[
+                        "open \"Chrome\"",
+                        "click @\"شريط العنوان والبحث\"",
+                        "type \"ads.example.com\"",
+                        "press return",
+                        "click @\"تنزيل التقرير\"",
+                    ],
+                ),
+                Lesson {
+                    name: "وقت الشغل".into(),
+                    what: What::Said("افتح التنزيلات".into()),
+                },
+                shown(
+                    "رسالة الصباح",
+                    &["open \"Outlook\"", "click @\"رسالة جديدة\"", "type \"صباح الخير\""],
+                ),
+            ];
+            super::lessons::open(samples);
+            shot(super::lessons::window(), 0, "lessons");
+            super::lessons::press("rename", 0);
+            shot(super::lessons::window(), 0, "lessons-rename");
+            super::lessons::press("drop", 0);
+            pump(200);
+            super::lessons::press("edit", 0);
+            pump(200);
+            super::lessons::press("change", 2);
+            shot(super::lessons::window(), 0, "lessons-edit");
+            super::lessons::open(Vec::new());
+            shot(super::lessons::window(), 0, "lessons-empty");
+            super::lessons::close();
+            // «ذاكرتي» and «آخر المشاكل», with made-up entries.
+            use crate::cmdlog::{Entry, Kind, Outcome};
+            use crate::mine::Item;
+            let word = |say: &str, mean: &str, uses| Item::Means {
+                say: say.into(),
+                mean: mean.into(),
+                uses,
+            };
+            super::lessons::open_memory(vec![
+                Item::Prefer {
+                    what: "browser".into(),
+                    mean: "Edge".into(),
+                    uses: 12,
+                },
+                word("شغلي", "مجلد المشاريع", 4),
+                word("المفكرة", "Notepad++", 0),
+                Item::Pick {
+                    what: "profile".into(),
+                    say: "Google Chrome".into(),
+                    mean: "العمل".into(),
+                    uses: 6,
+                },
+                Item::Person {
+                    say: "سامي".into(),
+                    mean: "sami@example.com".into(),
+                    uses: 2,
+                },
+                Item::Note {
+                    text: "أحب الخط الكبير في المستندات".into(),
+                },
+            ]);
+            shot(super::lessons::window(), 0, "memory");
+            super::lessons::scroll(100_000);
+            pump(200);
+            shot(super::lessons::window(), 0, "memory-learned");
+            super::lessons::scroll(-100_000);
+            pump(200);
+            super::lessons::press("word", 0);
+            pump(200);
+            shot(super::lessons::window(), 0, "memory-new-word");
+            let e = |at: &str, kind: Kind, text: &str| Entry {
+                at: at.into(),
+                kind,
+                text: text.into(),
+            };
+            let run = |version: &str, day: &str, entries: Vec<Entry>| crate::history::Run {
+                version: version.into(),
+                day: day.into(),
+                at: "21:40:02".into(),
+                entries,
+            };
+            super::lessons::open_problems(vec![
+                run(
+                    "0.9.10",
+                    "2026-12-21",
+                    vec![
+                        e("18:02:11", Kind::Task, "سجّل الشاشة"),
+                        e(
+                            "18:02:13",
+                            Kind::Step(Outcome::Failed),
+                            "بدء تسجيل الشاشة (ما تمّت: ما لقيت مسجّل يشتغل على هالجهاز)",
+                        ),
+                    ],
+                ),
+                run(
+                    env!("CARGO_PKG_VERSION"),
+                    "2026-12-22",
+                    vec![
+                        e("21:44:29", Kind::Task, "افتح التنزيلات"),
+                        e("21:44:30", Kind::Step(Outcome::Done), "فتح: التنزيلات"),
+                        e("21:50:26", Kind::Task, "نقّص السطوع إلى 10%"),
+                        e(
+                            "21:50:27",
+                            Kind::Step(Outcome::Failed),
+                            "ضبط سطوع الشاشة: 10 (ما تمّت: هذي الشاشة ما تخلي ويندوز يغيّر سطوعها)",
+                        ),
+                        e("21:53:20", Kind::Task, "افتح ملف التقرير الشهري"),
+                        e(
+                            "21:53:22",
+                            Kind::Step(Outcome::Failed),
+                            "فتح: \"التقرير الشهري\" (ما تمّت: ما فيه برنامج أو مجلد بهذا الاسم على جهازك)",
+                        ),
+                    ],
+                ),
+            ]);
+            shot(super::lessons::window(), 0, "problems");
+            super::lessons::press("everything", 0);
+            pump(200);
+            shot(super::lessons::window(), 0, "problems-everything");
+            super::lessons::open_problems(Vec::new());
+            shot(super::lessons::window(), 0, "problems-empty");
+            super::lessons::close();
+        }
         super::cmdlog::open();
         shot(super::cmdlog::window(), 0, "command-log");
         hide(super::cmdlog::window());
@@ -2913,26 +3429,114 @@ fn memory_path() -> Option<std::path::PathBuf> {
         .map(|d| d.join("memory.json"))
 }
 
-/// Open the memory file in Notepad, to read or edit it.
-fn open_memory() {
-    let Some(path) = memory_path() else { return };
-    if !path.exists() {
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        let _ = std::fs::write(&path, "{\n  \"version\": 1,\n  \"facts\": [],\n  \"ways\": []\n}\n");
+/// What the person taught, as the files on this PC hold it now.
+pub fn lessons_on_disk() -> Vec<crate::lessons::Lesson> {
+    let Some(path) = memory_path() else { return Vec::new() };
+    let read = |p: &std::path::Path| std::fs::read_to_string(p).unwrap_or_default();
+    crate::lessons::read(&read(&path), &read(&path.with_file_name("fast-phrases.json")))
+}
+
+/// The app's own pages the brain can open by name.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Page {
+    Lessons = 0,
+    Settings = 1,
+    Memory = 2,
+    Problems = 3,
+}
+
+/// `window lessons|settings|memory|problems`, from the brain: "وريني دروسي",
+/// "افتح ويندو لايف".
+pub fn open_page(page: Page) -> Result<&'static str, String> {
+    let Some(&main) = MAIN.get() else {
+        return Err("lessons: only the Windolive app has this page".into());
+    };
+    // SAFETY: posting to our own window; the UI thread opens the page.
+    unsafe {
+        PostMessageW(Some(HWND(main as _)), WM_LESSONS, WPARAM(page as usize), LPARAM(0)).map_err(|e| e.to_string())?;
     }
-    let arg = wide(&format!("\"{}\"", path.display()));
+    Ok(match page {
+        Page::Lessons => "lessons",
+        Page::Settings => "settings",
+        Page::Memory => "memory",
+        Page::Problems => "problems",
+    })
+}
+
+/// A yes or no question about a lesson, over its page. Enter is No.
+pub fn sure(question: &str) -> bool {
+    let style = MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2;
+    message_over(super::lessons::window(), question, style) == IDYES
+}
+
+fn still_working() -> bool {
+    let busy = BUSY.load(Ordering::SeqCst);
+    if busy {
+        show(
+            "Still working on the last task. Press Esc twice to stop it.",
+            Phase::Problem,
+        );
+        hide_later(4000);
+    }
+    busy
+}
+
+/// From "دروسي": teach mode for `name` ("" asks for the name first). False
+/// while something runs.
+pub fn teach_lesson(name: String) -> bool {
+    if still_working() {
+        return false;
+    }
+    teach_now(name);
+    true
+}
+
+/// From "دروسي": the lesson, asked for by its name as if it was typed.
+pub fn run_lesson(name: String) -> bool {
+    if still_working() {
+        return false;
+    }
+    submit(Request::Text(name));
+    true
+}
+
+/// What went wrong lately, for the person to read.
+fn open_problems() {
+    super::lessons::open_problems(history_on_disk());
+}
+
+/// The runs the record holds now (`crate::history`).
+pub fn history_on_disk() -> Vec<crate::history::Run> {
+    crate::history::read(&std::fs::read_to_string(super::cmdlog::history_path()).unwrap_or_default())
+}
+
+/// «ذاكرتي» as the files on this PC hold it now.
+pub fn mine_on_disk() -> Vec<crate::mine::Item> {
+    let Some(path) = memory_path() else { return Vec::new() };
+    let read = |p: &std::path::Path| std::fs::read_to_string(p).unwrap_or_default();
+    crate::mine::read(&read(&path.with_file_name("my-memory.json")), &read(&path))
+}
+
+/// The technical file (app.log), for support: internals, in English.
+pub fn open_technical_log() {
+    let path = wide(&log_path().to_string_lossy());
     // SAFETY: strings live for the call.
     unsafe {
-        ShellExecuteW(
-            None,
-            w!("open"),
-            w!("notepad.exe"),
-            PCWSTR(arg.as_ptr()),
-            None,
-            SW_SHOWNORMAL,
-        );
+        ShellExecuteW(None, w!("open"), PCWSTR(path.as_ptr()), None, None, SW_SHOWNORMAL);
+    }
+}
+
+/// «ذاكرتي»: what the person told Windolive about their own words.
+fn open_memory() {
+    super::lessons::open_memory(mine_on_disk());
+}
+
+/// The box that asks for a job's name was closed without one.
+fn no_lesson() {
+    if ASK_TEACH.swap(false, Ordering::SeqCst) {
+        show("Not saved.", Phase::Done);
+        hide_later(3000);
+        after_teaching();
     }
 }
 
@@ -2940,80 +3544,121 @@ fn open_memory() {
 /// (after they see them and say yes). Runs on its own thread.
 fn start_teach(name: String) {
     BUSY.store(true, Ordering::SeqCst);
-    show(
-        "Watching: do the job now. Press Esc twice when you are done.",
-        Phase::Thinking,
-    );
-    std::thread::spawn(move || {
-        let result = super::teach::record(|n| {
-            show(
-                &format!("Watching: {n} steps so far. Esc twice when done."),
-                Phase::Thinking,
-            );
-        });
-        BUSY.store(false, Ordering::SeqCst);
-        let events = match result {
-            Ok(e) => e,
-            Err(e) => {
-                show(&e, Phase::Problem);
-                hide_later_any(6000);
-                return;
+    UI.with(|ui| {
+        if let Some(ui) = ui.borrow().as_ref() {
+            // SAFETY: a timer on our own window.
+            unsafe {
+                let _ = KillTimer(Some(ui.main), TIMER_HIDE);
             }
-        };
-        let steps = crate::teach::steps(&events);
-        log(&format!(
-            "teach {name:?}: {} events, {} steps",
-            events.len(),
-            steps.len()
-        ));
-        if steps.is_empty() {
-            show(
-                "I did not see any clicks or typing, so nothing was saved.",
-                Phase::Problem,
-            );
-            hide_later_any(6000);
-            return;
         }
-        let kept: Vec<String> = steps.iter().rev().take(12).rev().cloned().collect();
-        let listing: Vec<String> = kept
-            .iter()
-            .enumerate()
-            .map(|(i, s)| format!("{}. {s}", i + 1))
-            .collect();
-        let more = if steps.len() > kept.len() {
-            format!(
-                "\n(the first {} steps are left out: a saved way keeps the last 12)",
-                steps.len() - kept.len()
-            )
-        } else {
-            String::new()
-        };
-        if !yes(
-            &format!(
-                "Save these steps as \"{name}\"? Next time, ask for it by name.\n\n{}{more}",
-                listing.join("\n")
-            ),
-            MB_ICONQUESTION,
-        ) {
-            show("Not saved.", Phase::Done);
-            hide_later_any(3000);
-            return;
-        }
-        match save_way(&name, &kept) {
-            Ok(()) => show(&format!("Saved \"{name}\". Ask me for it any time."), Phase::Done),
-            Err(e) => show(&format!("Could not save: {e}"), Phase::Problem),
-        }
-        hide_later_any(6000);
     });
+    super::bar::state(|s| (s.teaching, s.paused, s.steps) = (true, false, false));
+    show(WATCHING, Phase::Teaching);
+    std::thread::spawn(move || {
+        tell_door(Entry::TeachStart); // no other program acts while they show the job
+        let result = super::teach::record(teach_shows);
+        let (text, phase, ms) = taught(&name, result);
+        tell_door(Entry::TeachEnd);
+        super::bar::state(|s| (s.teaching, s.paused, s.steps) = (false, false, false));
+        BUSY.store(false, Ordering::SeqCst);
+        show(&text, phase);
+        hide_later_any(ms);
+        if LIVE_AGAIN.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_secs(4)); // time to read it
+            if let Some(&main) = MAIN.get() {
+                // SAFETY: posting to our own window; a closed window only drops it.
+                unsafe {
+                    let _ = PostMessageW(Some(HWND(main as _)), WM_TAUGHT, WPARAM(0), LPARAM(0));
+                }
+            }
+        }
+    });
+}
+
+const WATCHING: &str = "Watching only: do the job now.";
+
+/// The bar during a lesson: the last step in plain words, or the pause.
+fn teach_shows(w: &super::teach::Watch) {
+    super::bar::state(|s| (s.paused, s.steps) = (w.paused, w.steps > 0));
+    let phase = if w.paused { Phase::Paused } else { Phase::Teaching };
+    match &w.last {
+        Some(step) => {
+            let step = crate::teach::plain(step, i18n::arabic());
+            show_unlogged(&format!("{}. {step}", w.steps), phase);
+        }
+        None => show(WATCHING, phase),
+    }
+}
+
+/// The end of a lesson: the steps are read back, saved on a yes, and only
+/// then called learned. What the bar says, its state, and for how long.
+fn taught(name: &str, result: Result<Vec<crate::teach::Ev>, String>) -> (String, Phase, u32) {
+    let events = match result {
+        Ok(e) => e,
+        Err(e) => return (e, Phase::Problem, 6000),
+    };
+    if super::teach::cancelled() {
+        return ("Not saved.".into(), Phase::Done, 3000);
+    }
+    let steps = crate::teach::steps(&events);
+    log(&format!("teach: {} events, {} steps", events.len(), steps.len()));
+    if steps.is_empty() {
+        let none = "I did not see any clicks or typing, so nothing was saved.";
+        return (none.into(), Phase::Problem, 6000);
+    }
+    if steps.len() > crate::teach::MAX_STEPS {
+        let long = "That was a long job, so nothing was saved. Teach it to me in smaller parts.";
+        return (long.into(), Phase::Problem, 8000);
+    }
+    let listing: Vec<String> = steps
+        .iter()
+        .enumerate()
+        .map(|(i, s)| format!("{}. {}", i + 1, crate::teach::plain(s, i18n::arabic())))
+        .collect();
+    let question = format!(
+        "{}\n\n{}\n\n{}",
+        tr(&format!("This is what I learned for \"{name}\":")),
+        listing.join("\n"),
+        tr("Save it? Next time, ask for it by name."),
+    );
+    if !yes(&question, MB_ICONQUESTION) {
+        return ("Not saved.".into(), Phase::Done, 3000);
+    }
+    match save_way(name, &steps) {
+        Ok(()) => {
+            tell_door(Entry::LessonSaved);
+            (
+                format!("Learned: \"{name}\". Ask for it by name and I will do it."),
+                Phase::Done,
+                9000,
+            )
+        }
+        Err(e) => {
+            log(&format!("teach: not saved: {e}"));
+            (
+                "It was not saved, so I did not learn it. Try again.".into(),
+                Phase::Problem,
+                8000,
+            )
+        }
+    }
 }
 
 /// `windolive memory learn NAME` with the steps on stdin, with the bundled brain.
 fn save_way(name: &str, steps: &[String]) -> Result<(), String> {
+    let json = serde_json::to_string(steps).map_err(|e| e.to_string())?;
+    brain_cli(&["memory", "learn", name, "--shown"], &json)
+}
+
+/// Runs the bundled brain's command line with `input` on its stdin. Err:
+/// what it said on stderr.
+pub fn brain_cli(args: &[&str], input: &str) -> Result<(), String> {
     use std::io::Write as _;
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let python = crate::brain::bundled_python(&exe).ok_or("the brain is not installed next to the app")?;
     let mut cmd = std::process::Command::new(python);
-    cmd.args(["-I", "-B", "-m", "windolive.cli", "memory", "learn", name])
+    cmd.args(["-I", "-B", "-m", "windolive.cli"])
+        .args(args)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
@@ -3022,17 +3667,18 @@ fn save_way(name: &str, steps: &[String]) -> Result<(), String> {
         cmd.creation_flags(0x0800_0000); // no console window
     }
     let mut child = cmd.spawn().map_err(|e| e.to_string())?;
-    let json = serde_json::to_string(steps).map_err(|e| e.to_string())?;
     child
         .stdin
         .take()
         .ok_or("no stdin")?
-        .write_all(json.as_bytes())
+        .write_all(input.as_bytes())
         .map_err(|e| e.to_string())?;
     let out = child.wait_with_output().map_err(|e| e.to_string())?;
     log(&format!(
-        "memory learn: {}",
-        String::from_utf8_lossy(&out.stdout).trim()
+        "{} {}: {}",
+        args.first().unwrap_or(&""),
+        args.get(1).unwrap_or(&""),
+        if out.status.success() { "saved" } else { "refused" }
     ));
     if out.status.success() {
         Ok(())

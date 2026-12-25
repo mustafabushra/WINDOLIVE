@@ -10,14 +10,12 @@
 //! blanked in that frame (`Found::incomplete`).
 
 use windows::Win32::Foundation::HWND;
-use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, IUIAutomation2, IUIAutomationCacheRequest, IUIAutomationCondition, TreeScope_Subtree,
-    UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId, UIA_ClassNamePropertyId, UIA_ControlTypePropertyId,
-    UIA_HelpTextPropertyId, UIA_IsPasswordPropertyId, UIA_NamePropertyId, UIA_PROPERTY_ID,
+    IUIAutomation, IUIAutomationCacheRequest, IUIAutomationCondition, TreeScope_Subtree, UIA_AutomationIdPropertyId,
+    UIA_BoundingRectanglePropertyId, UIA_ClassNamePropertyId, UIA_ControlTypePropertyId, UIA_HelpTextPropertyId,
+    UIA_IsPasswordPropertyId, UIA_NamePropertyId, UIA_PROPERTY_ID,
 };
-use windows::core::Interface;
 
 use crate::uia;
 
@@ -46,12 +44,7 @@ impl Secrets {
     pub fn new() -> Result<Secrets, String> {
         // SAFETY: COM is initialized (MTA) by win::init before any backend.
         unsafe {
-            let uia: IUIAutomation =
-                CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).map_err(err("CUIAutomation"))?;
-            if let Ok(u2) = uia.cast::<IUIAutomation2>() {
-                let _ = u2.SetConnectionTimeout(TIMEOUT_MS);
-                let _ = u2.SetTransactionTimeout(TIMEOUT_MS);
-            }
+            let uia = super::ax::client(TIMEOUT_MS).map_err(err("CUIAutomation"))?;
             let cache = uia.CreateCacheRequest().map_err(err("cache request"))?;
             for id in [
                 UIA_BoundingRectanglePropertyId,

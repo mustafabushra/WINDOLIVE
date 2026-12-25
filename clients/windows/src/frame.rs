@@ -37,7 +37,7 @@ pub fn has_pixels(width: i32, height: i32) -> bool {
 impl Bgra {
     pub fn black(width: u32, height: u32) -> Bgra {
         let mut data = vec![0u8; width as usize * height as usize * 4];
-        for px in data.chunks_exact_mut(4) {
+        for px in data.as_chunks_mut::<4>().0 {
             px[3] = 255;
         }
         Bgra { width, height, data }
@@ -131,7 +131,7 @@ pub fn composite(region: [f64; 4], layers: &[Layer]) -> Bgra {
                 let d = (oy as usize * w as usize + ox as usize) * 4;
                 let src = &l.image.data[s..s + bytes];
                 let dst = &mut out.data[d..d + bytes];
-                for (to, from) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+                for (to, from) in dst.as_chunks_mut::<4>().0.iter_mut().zip(src.as_chunks::<4>().0) {
                     to[..3].copy_from_slice(&from[..3]); // keep the frame opaque
                 }
             }
@@ -158,8 +158,8 @@ pub fn blank(img: &mut Bgra, region: [f64; 4], rects: &[[f64; 4]]) -> usize {
         touched += 1;
         for row in y..y + h {
             let start = (row as usize * img.width as usize + x as usize) * 4;
-            for px in img.data[start..start + w as usize * 4].chunks_exact_mut(4) {
-                px.copy_from_slice(&BLANK);
+            for px in img.data[start..start + w as usize * 4].as_chunks_mut().0 {
+                *px = BLANK;
             }
         }
     }
@@ -318,7 +318,7 @@ mod tests {
     #[test]
     fn fit_averages_rows_even_when_the_width_cannot_shrink() {
         let mut strip = Bgra::black(1, 4);
-        for (i, px) in strip.data.chunks_exact_mut(4).enumerate() {
+        for (i, px) in strip.data.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             px[0] = 20 * i as u8;
         }
         let out = fit(strip, 2);
@@ -411,7 +411,7 @@ mod tests {
 
     fn solid(w: u32, h: u32, bgr: [u8; 3]) -> Bgra {
         let mut b = Bgra::black(w, h);
-        for px in b.data.chunks_exact_mut(4) {
+        for px in b.data.as_chunks_mut::<4>().0 {
             px[..3].copy_from_slice(&bgr);
         }
         b
@@ -481,7 +481,7 @@ mod tests {
         let region = [-3.0, -1.0, 5.0, 3.0];
         let lower = solid(5, 3, [9, 7, 8]);
         let mut upper = solid(3, 2, [0, 7, 8]);
-        for (i, pixel) in upper.data.chunks_exact_mut(4).enumerate() {
+        for (i, pixel) in upper.data.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             pixel[0] = i as u8 + 1;
             pixel[3] = 0;
         }
@@ -507,7 +507,7 @@ mod tests {
     #[test]
     fn composite_keeps_the_pixel_mapping_at_fractional_origins() {
         let mut image = solid(7, 1, [0, 0, 0]);
-        for (i, pixel) in image.data.chunks_exact_mut(4).enumerate() {
+        for (i, pixel) in image.data.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             pixel[0] = i as u8 + 1;
         }
         let layer = Layer {
@@ -517,7 +517,7 @@ mod tests {
         };
         // At x=4, (0.1 + 4) - 0.1 rounds just below 4, repeating column 3.
         let out = composite([0.1, 0.0, 7.0, 1.0], &[layer]);
-        let blue: Vec<_> = out.data.chunks_exact(4).map(|p| p[0]).collect();
+        let blue: Vec<_> = out.data.as_chunks::<4>().0.iter().map(|p| p[0]).collect();
         assert_eq!(blue, [0, 2, 3, 4, 4, 6, 0]);
     }
 

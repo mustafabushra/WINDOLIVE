@@ -60,6 +60,13 @@ def test_the_msi_build_defaults_to_it():
     assert m and m.group(1) == VERSION
 
 
+def test_the_browser_extension_carries_it():
+    import json
+
+    manifest = json.loads((ROOT / "clients" / "chrome-extension" / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["version"] == VERSION
+
+
 def test_the_msi_check_example_names_it():
     script = (ROOT / "clients" / "windows" / "packaging" / "check-msi.ps1").read_text(encoding="utf-8")
     assert re.findall(r"out/Windolive-(\d+\.\d+\.\d+)-x64\.msi", script) == [VERSION]

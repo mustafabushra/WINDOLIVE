@@ -126,6 +126,7 @@ def test_a_sent_line_is_never_withdrawn(monkeypatch):
 def test_an_allowed_line_dropped_as_stale_is_withdrawn(monkeypatch):
     from windolive.server import dispatch
 
+    monkeypatch.setattr(dispatch, "needs_a_look", lambda *a: True)
     monkeypatch.setattr(dispatch, "stale", lambda *a: True)  # the screen moved under the target
     turns(monkeypatch, ["click 4 6"])
     # The brain then waits for a fresh frame to replan: stop at the withdrawal.

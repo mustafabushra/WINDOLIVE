@@ -2,7 +2,8 @@
 //! (no title bar, so its accessibility tree holds only these controls) with
 //! a Name field, a Password field holding a known secret, and a button.
 //! It prints `ready pid=N` once shown, `pressed name=TEXT` on every press of
-//! the button, and exits by itself after two minutes.
+//! the button, and exits by itself after two minutes. The line `hang MS` on
+//! its input makes the window stop answering for that long.
 
 #[cfg(not(windows))]
 fn main() {
@@ -27,9 +28,10 @@ mod app {
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::WindowsAndMessaging::{
         BN_CLICKED, BS_PUSHBUTTON, CreateWindowExW, DefWindowProcW, DispatchMessageW, ES_AUTOHSCROLL, ES_PASSWORD,
-        GetDlgItem, GetMessageW, GetWindowTextW, HMENU, IDC_ARROW, KillTimer, LoadCursorW, MSG, PostQuitMessage,
-        RegisterClassW, SW_SHOW, SetTimer, ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_COMMAND,
-        WM_DESTROY, WM_TIMER, WNDCLASSW, WS_BORDER, WS_CHILD, WS_POPUP, WS_TABSTOP, WS_VISIBLE,
+        GetDlgItem, GetMessageW, GetWindowTextW, HMENU, IDC_ARROW, KillTimer, LoadCursorW, MSG, PostMessageW,
+        PostQuitMessage, RegisterClassW, SW_SHOW, SetTimer, ShowWindow, TranslateMessage, WINDOW_EX_STYLE,
+        WINDOW_STYLE, WM_APP, WM_COMMAND, WM_DESTROY, WM_TIMER, WNDCLASSW, WS_BORDER, WS_CHILD, WS_POPUP, WS_TABSTOP,
+        WS_VISIBLE,
     };
     use windows::core::{PCWSTR, w};
 
@@ -39,6 +41,7 @@ mod app {
     /// The fixture's secret: the test checks it never leaves the client.
     pub const SECRET: &str = "fixture-secret-7f3a";
     const LIFETIME_MS: u32 = 120_000;
+    const HANG: u32 = WM_APP + 1;
 
     fn text(hwnd: HWND, id: i32) -> String {
         // SAFETY: a child of our own window; the buffer outlives the call.
@@ -67,6 +70,12 @@ mod app {
                     let _ = KillTimer(Some(hwnd), 1);
                     PostQuitMessage(0);
                 }
+                LRESULT(0)
+            }
+            HANG => {
+                println!("hangs");
+                let _ = std::io::stdout().flush();
+                std::thread::sleep(std::time::Duration::from_millis(wparam.0 as u64));
                 LRESULT(0)
             }
             WM_DESTROY => {
@@ -163,6 +172,14 @@ mod app {
             )?;
             let _ = ShowWindow(hwnd, SW_SHOW);
             SetTimer(Some(hwnd), 1, LIFETIME_MS, None);
+            let window = hwnd.0 as isize;
+            std::thread::spawn(move || {
+                for line in std::io::stdin().lines().map_while(Result::ok) {
+                    if let Some(ms) = line.strip_prefix("hang ").and_then(|ms| ms.trim().parse().ok()) {
+                        let _ = PostMessageW(Some(HWND(window as *mut _)), HANG, WPARAM(ms), LPARAM(0));
+                    }
+                }
+            });
             println!("ready pid={}", std::process::id());
             let _ = std::io::stdout().flush();
             let mut msg = MSG::default();

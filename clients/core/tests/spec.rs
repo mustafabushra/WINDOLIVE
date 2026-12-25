@@ -133,6 +133,14 @@ fn client_payloads_fit_the_spec() {
             at: 1.0,
             error: Some("stale_target".into()),
             observed: Some(json!({})),
+            device: Some(Device {
+                recording: Some(true),
+                writing: Some(false),
+                found: Some(Found {
+                    name: "Desktop/a.png".into(),
+                    at: 1.5,
+                }),
+            }),
         },
     );
     keys_fit(
@@ -188,6 +196,7 @@ fn client_payloads_fit_the_spec() {
             elements: Some(els.clone()),
             truncated: Some(true),
             unchanged: None,
+            unread: Some(true),
         },
     );
     keys_fit(
@@ -199,6 +208,12 @@ fn client_payloads_fit_the_spec() {
             elements: els,
             frame: Some([10, 10]),
             table: Some("t1".into()),
+            open: vec![OpenWindow {
+                app: "Notepad".into(),
+                title: "notes.txt".into(),
+                minimized: true,
+            }],
+            unread: Some(true),
         },
     );
     assert_eq!(serde_json::to_value(NackScope::UserInput).unwrap(), json!("user-input"));

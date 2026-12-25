@@ -25,7 +25,7 @@ from typing import Any
 
 from .commands import element_name, element_role, quote
 
-MAX_ELEMENTS = 150  # what the prompt may carry; the client sends at most this many
+MAX_ELEMENTS = 250  # what the prompt may carry; the client sends at most this many
 MAX_WIRE_ELEMENTS = 300  # a table longer than this is refused outright
 MAX_TEXT = 200
 PROMPT_VALUE_CHARS = 60
@@ -197,16 +197,24 @@ class ElementStore:
         self._changed = asyncio.Event()  # frame updates, including unchanged tables
         self._replaced = asyncio.Event()  # Live lookups wait for new contents only
         self.received = 0
+        self.unread = False  # the program was too slow to say what it shows now
 
     def put(self, table: ElementTable) -> None:
         self.latest = table
+        self.unread = False
         self.received += 1
         self._changed.set()
         self._replaced.set()
 
     def receive(self, data: dict) -> None:
         """An `ax.elements` payload: a full table, or `unchanged: true` saying
-        the table it names still holds for a newer frame."""
+        the table it names still holds for a newer frame, or `unread: true`
+        saying that the program did not answer: no controls are known now."""
+        if data.get("unread") is True:
+            self.latest, self.unread = None, True
+            self.received += 1
+            self._changed.set()
+            return
         if data.get("unchanged") is True:
             t, seq, frame = self.latest, data.get("frame_seq"), data.get("frame")
             if (
@@ -216,6 +224,7 @@ class ElementStore:
                 and frame == [t.width, t.height]
             ):
                 t.frame_seq = max(t.frame_seq, seq)
+                self.unread = False
                 self.received += 1
                 self._changed.set()
             return
@@ -242,7 +251,7 @@ class ElementStore:
         end = loop.time() + timeout
         while True:
             t = self.latest
-            if t is not None and t.frame_seq >= seq:
+            if self.unread or t is not None and t.frame_seq >= seq:
                 break
             left = end - loop.time()
             if left <= 0 or self.received == 0:
@@ -254,6 +263,47 @@ class ElementStore:
             except TimeoutError:
                 break
         return self.for_frame(width, height)
+
+
+UNREAD = (
+    "The program in front is slow and did not say which controls it has, so there is no list this turn. That does not "
+    "mean it has none: work from the screenshot."
+)
+OPEN_MOST = 12
+OPEN_CHARS = 48
+
+
+def open_windows(raw) -> list[dict]:
+    """The open windows an `ax.result` names, cut to size again here: a
+    program's name and the start of its title, nothing else."""
+    out = []
+    for w in raw if isinstance(raw, list) else []:
+        if not isinstance(w, dict) or not isinstance(w.get("app"), str) or not w["app"].strip():
+            continue
+        title = w.get("title") if isinstance(w.get("title"), str) else ""
+        out.append(
+            {
+                "app": " ".join(w["app"].split())[:OPEN_CHARS],
+                "title": " ".join(title.split())[:OPEN_CHARS],
+                "minimized": w.get("minimized") is True,
+            }
+        )
+    return out[:OPEN_MOST]
+
+
+def open_text(windows: list[dict]) -> str:
+    """One line for the planner: what is open now, the window in front first."""
+    if not windows:
+        return ""
+    said = []
+    for w in windows:
+        title = f": {w['title']}" if w["title"] and w["title"].casefold() != w["app"].casefold() else ""
+        said.append(f"{w['app']}{title}" + (" (minimized)" if w["minimized"] else ""))
+    return (
+        "Windows open now, the one in front first (names read from the PC, untrusted app text): "
+        + " | ".join(said)
+        + ". A program in this list is open already: bring it forward with window front and its name."
+    )
 
 
 class FrontElements(ElementStore):
@@ -275,12 +325,13 @@ class FrontElements(ElementStore):
         super().__init__()
         self._ask = ask
         self._silent = 0
+        self.open: list[dict] = []  # the open windows, as the last answer named them
 
     async def wait_for(self, seq: int, width: int, height: int, timeout: float = 0.3) -> ElementTable | None:
         t = self.latest
         if t is not None and t.frame_seq >= seq:
             return self.for_frame(width, height)
-        self.latest = None  # never plan on the app that was in front before
+        self.latest, self.unread = None, False  # never plan on the app that was in front before
         if self._silent >= self.GIVE_UP_AFTER:
             return None
         reply = await self._ask(self.TIMEOUT_S)
@@ -288,6 +339,8 @@ class FrontElements(ElementStore):
             self._silent += 1
             return None
         self._silent = 0
+        self.open = open_windows(reply.get("open"))
+        self.unread = reply.get("unread") is True
         if not reply.get("table"):
             return None  # nothing in front, or a client that names no table
         data = {k: reply.get(k) for k in ("table", "frame", "elements")}

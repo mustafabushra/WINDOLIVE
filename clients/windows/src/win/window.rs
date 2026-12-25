@@ -9,7 +9,8 @@ use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VK_MENU,
+    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY, VK_ESCAPE,
+    VK_MENU,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GWL_EXSTYLE, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
@@ -26,6 +27,18 @@ use crate::winlist;
 pub fn front() -> isize {
     // SAFETY: no arguments; null (0) while none is.
     unsafe { GetForegroundWindow() }.0 as isize
+}
+
+/// The window in front belongs to a program for writing
+/// (`launch::writes`): Return there is a new line, and sends nothing.
+pub fn writing() -> bool {
+    let pid = probe::pid_of(probe::hwnd(front()));
+    pid != 0
+        && probe::image_path(pid).is_some_and(|p| {
+            std::path::Path::new(&p)
+                .file_name()
+                .is_some_and(|n| crate::launch::writes(&n.to_string_lossy()))
+        })
 }
 
 /// Other apps' open windows, the one in front first, minimized ones too.
@@ -76,17 +89,11 @@ pub fn list() -> Vec<(isize, OpenWindow)> {
 pub fn switch_to(h: HWND) -> Result<(), String> {
     // SAFETY: plain window calls on a window listed a moment ago.
     unsafe {
-        if IsIconic(h).as_bool() {
-            let _ = ShowWindow(h, SW_RESTORE);
-        }
-        if GetForegroundWindow() == h || SetForegroundWindow(h).as_bool() {
-            return Ok(());
-        }
-        let key = |flags: KEYBD_EVENT_FLAGS| INPUT {
+        let key = |vk: VIRTUAL_KEY, flags: KEYBD_EVENT_FLAGS| INPUT {
             r#type: INPUT_KEYBOARD,
             Anonymous: INPUT_0 {
                 ki: KEYBDINPUT {
-                    wVk: VK_MENU,
+                    wVk: vk,
                     wScan: 0,
                     dwFlags: flags,
                     time: 0,
@@ -94,10 +101,25 @@ pub fn switch_to(h: HWND) -> Result<(), String> {
                 },
             },
         };
-        SendInput(
-            &[key(KEYBD_EVENT_FLAGS(0)), key(KEYEVENTF_KEYUP)],
-            size_of::<INPUT>() as i32,
-        );
+        let tap = |vk: VIRTUAL_KEY| {
+            SendInput(
+                &[key(vk, KEYBD_EVENT_FLAGS(0)), key(vk, KEYEVENTF_KEYUP)],
+                size_of::<INPUT>() as i32,
+            )
+        };
+        let switcher = || winlist::SWITCHER_CLASSES.contains(&probe::class_name(GetForegroundWindow()).as_str());
+        if switcher() {
+            // Task View keeps the front to itself until it is closed.
+            tap(VK_ESCAPE);
+            seen(|| !switcher(), Duration::from_millis(800));
+        }
+        if IsIconic(h).as_bool() {
+            let _ = ShowWindow(h, SW_RESTORE);
+        }
+        if GetForegroundWindow() == h || SetForegroundWindow(h).as_bool() {
+            return Ok(());
+        }
+        tap(VK_MENU);
         if SetForegroundWindow(h).as_bool() {
             Ok(())
         } else {
@@ -236,7 +258,34 @@ pub fn act(h: HWND, action: WindowAction) -> Result<&'static str, String> {
                 (shell::sort(h.0 as isize, action), "window-sort")
             }
             // Keys, not a window change: see `WinInput::window`.
-            WindowAction::UndoFiles | WindowAction::Brighter | WindowAction::Dimmer => {
+            WindowAction::UndoFiles
+            | WindowAction::Brighter
+            | WindowAction::Dimmer
+            | WindowAction::Brightness
+            | WindowAction::Volume
+            | WindowAction::Mute
+            | WindowAction::Unmute
+            | WindowAction::MoveFiles
+            | WindowAction::CopyFiles
+            | WindowAction::RenameFile
+            | WindowAction::LatestFile
+            | WindowAction::SelectFile
+            | WindowAction::RenameBack
+            | WindowAction::DeleteFiles
+            | WindowAction::EmptyBin
+            | WindowAction::RecordStart
+            | WindowAction::RecordStop
+            | WindowAction::HideIcons
+            | WindowAction::ShowIcons
+            | WindowAction::ShowMoved
+            | WindowAction::Teach
+            | WindowAction::Lessons
+            | WindowAction::OwnSettings
+            | WindowAction::Memory
+            | WindowAction::Problems
+            | WindowAction::BluetoothOn
+            | WindowAction::BluetoothOff
+            | WindowAction::SaveAs => {
                 return Err("bad_command: this takes no window".into());
             }
             // Every window, not one: see `run`.
@@ -294,14 +343,53 @@ fn all(back: bool) -> Result<&'static str, String> {
     }
 }
 
+/// Windows' own panels that Esc closes: Start and search.
+const START_PANELS: [&str; 3] = ["startmenuexperiencehost.exe", "searchhost.exe", "searchapp.exe"];
+
+pub fn start_open() -> bool {
+    // SAFETY: a plain read of the window in front.
+    let h = unsafe { GetForegroundWindow() };
+    let path = probe::image_path(probe::pid_of(h)).unwrap_or_default();
+    let exe = path.rsplit('\\').next().unwrap_or("").to_lowercase();
+    START_PANELS.contains(&exe.as_str())
+}
+
+/// `window close "Start"`. Esc, and only while Start is in front: in any
+/// other window Esc would cancel something of the person's. The Win key is a
+/// switch and would open Start when it was closed.
+pub fn close_start(mut press: impl FnMut(&[&str]) -> Result<&'static str, String>) -> Result<&'static str, String> {
+    if !start_open() {
+        return Ok("start-closed");
+    }
+    press(&["escape"])?;
+    if seen(|| !start_open(), Duration::from_secs(1)) {
+        Ok("start-close")
+    } else {
+        Err("window_unchanged: the Start menu is still open".into())
+    }
+}
+
 /// `window ACTION "Name"`; "" is the window in front.
 pub fn run(action: WindowAction, name: &str) -> Result<&'static str, String> {
     if matches!(action, WindowAction::Desktop | WindowAction::RestoreAll) {
         return all(action == WindowAction::RestoreAll);
     }
-    let windows = list();
+    let mut windows = list();
+    if name.trim().starts_with('#') {
+        // Counted as Task View shows them, without Task View itself.
+        windows.retain(|(h, _)| !winlist::SWITCHER_CLASSES.contains(&probe::class_name(probe::hwnd(*h)).as_str()));
+    }
     let known: Vec<OpenWindow> = windows.iter().map(|(_, w)| w.clone()).collect();
-    let i = launch::find_window(name, action, &known)?;
+    let i = if action.sorts() && name.contains('/') {
+        // "Pictures/Screenshots": the window that shows that very folder.
+        let dir = super::files::dir(&launch::place(name)?)?;
+        windows
+            .iter()
+            .position(|(h, w)| w.folder && super::shell::shows(*h, &dir))
+            .ok_or_else(|| format!("window_not_found: no open window shows {name:?}"))?
+    } else {
+        launch::find_window(name, action, &known)?
+    };
     if !matches!(action, WindowAction::Minimize | WindowAction::Close) && !launch::may_front(&known[i]) {
         return Err("denied: Windolive does not bring shells and script hosts to the front".into());
     }

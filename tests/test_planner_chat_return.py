@@ -126,9 +126,12 @@ def test_return_with_unknown_focus_still_asks(monkeypatch):
     assert "press return" not in ran
 
 
-def test_a_send_word_in_the_task_still_makes_the_offline_check_ask_at_the_click(monkeypatch):
+def test_a_send_word_in_the_task_makes_the_offline_check_ask_at_the_key_that_sends(monkeypatch):
+    """Since 0.9.19 consent goes by the control itself: the message box is
+    clicked and written in, and the Return that sends it asks."""
     ran, asked = run(monkeypatch, [MESSAGE, SEND], CLICK_THEN_RETURN, task="Reply to Bob: on my way", decider="local")
-    assert asked == [(0, "click 20 78")] and ran == []
+    assert asked == [(2, "press return")]
+    assert ran[0] == "click 20 78" and "press return" not in ran
 
 
 @pytest.mark.parametrize(

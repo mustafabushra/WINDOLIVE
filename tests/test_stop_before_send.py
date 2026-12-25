@@ -479,6 +479,8 @@ class LabelSession:
         self.posted: list[dict] = []
         self.acted: list = []
         self.action_times: list = []
+        self.question_closed_t = None
+        self.capabilities = set()
 
     def validate_mode(self, mode):
         pass

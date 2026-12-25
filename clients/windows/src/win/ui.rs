@@ -7,7 +7,7 @@ use windows::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, CLEARTYPE_QUALITY,
     CLIP_DEFAULT_PRECIS, CreateCompatibleDC, CreateDIBSection, CreateFontW, DEFAULT_CHARSET, DIB_RGB_COLORS,
     DRAW_TEXT_FORMAT, DT_CALCRECT, DT_NOPREFIX, DT_RTLREADING, DT_WORDBREAK, DeleteDC, DeleteObject, DrawTextW, GetDC,
-    GetMonitorInfoW, HBITMAP, HDC, HFONT, HGDIOBJ, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+    GetLayout, GetMonitorInfoW, HBITMAP, HDC, HFONT, HGDIOBJ, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
     OUT_DEFAULT_PRECIS, ReleaseDC, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{ULW_ALPHA, UpdateLayeredWindow};
@@ -192,7 +192,10 @@ pub fn text(dc: HDC, font: HFONT, s: &str, r: RECT, c: Rgba, flags: DRAW_TEXT_FO
         return; // an empty slice's pointer dangles, and DrawTextW reads it
     }
     let mut r = r;
-    let rtl = if crate::app::reads_right_to_left(s, crate::i18n::arabic()) {
+    // On a mirrored window's DC the flag means the other direction.
+    // SAFETY: a plain query of the DC.
+    let mirrored = unsafe { GetLayout(dc) } & 1 /* LAYOUT_RTL */ == 1;
+    let rtl = if crate::app::reads_right_to_left(s, crate::i18n::arabic()) != mirrored {
         DT_RTLREADING
     } else {
         DRAW_TEXT_FORMAT(0)

@@ -74,6 +74,9 @@ pub const SHELL_CLASSES: [&str; 5] = [
     "#32769",
 ];
 
+/// The window Windows draws Task View and Alt+Tab in (11, then 10).
+pub const SWITCHER_CLASSES: [&str; 2] = ["XamlExplorerHostIslandWindow", "MultitaskingViewFrame"];
+
 /// The window class is one of the shell's desktop or taskbar windows.
 pub fn is_shell_window(class: &str) -> bool {
     SHELL_CLASSES.contains(&class)

@@ -28,6 +28,7 @@ def test_msi_restores_rustflags(tmp_path, original, outcome):
     client.parent.mkdir(parents=True)
     client.write_bytes(pe(["KERNEL32.dll"]))  # a client the import check passes
     client.with_name("windolive-app.exe").write_bytes(pe(["KERNEL32.dll"]))  # and the app
+    client.with_name("windolive-page-bridge.exe").write_bytes(pe(["KERNEL32.dll"]))  # and the bridge
     env = dict(os.environ, CARGO_OUTCOME=outcome)
     if original is None:
         env.pop("RUSTFLAGS", None)

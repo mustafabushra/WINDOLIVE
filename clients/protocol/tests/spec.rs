@@ -168,6 +168,7 @@ fn client_payloads_round_trip_with_every_field() {
     check::<CommandResults>(&s, "CommandResults");
     check::<CommandResult>(&s, "CommandResult");
     check::<InputNack>(&s, "InputNack");
+    check::<Stopped>(&s, "Stopped");
     check::<TaskAction>(&s, "TaskAction");
     check::<ConfirmReply>(&s, "ConfirmReply");
     check::<ClientState>(&s, "ClientState");
@@ -176,6 +177,7 @@ fn client_payloads_round_trip_with_every_field() {
     check::<AxElement>(&s, "AXElement");
     check::<AxElements>(&s, "AXElements");
     check::<AxResult>(&s, "AXResult");
+    check::<OpenWindow>(&s, "OpenWindow");
     check::<MemorySet>(&s, "MemorySet");
     check::<RoutinesSet>(&s, "RoutinesSet");
     check::<RoutinePlan>(&s, "RoutinePlan");

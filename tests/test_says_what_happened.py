@@ -209,3 +209,18 @@ def test_the_voice_never_calls_a_stopped_job_done():
         assert "Nothing was running" in out["note"]
 
     voice(script)
+
+
+def test_text_for_a_program_whose_window_did_not_come_is_not_typed_elsewhere(monkeypatch):
+    """0.9.16 on a laptop: Notepad took longer to show than the wait, and the
+    text went to the window that was still in front. The client now holds the
+    keys back and says so (`open_not_front`); nothing after it runs."""
+
+    async def script(pc):
+        lines = await pc.ask("افتح المفكرة واكتب مرحبا")
+        assert lines[0] == 'open "Notepad"' and not any(line.startswith("type") for line in lines[2:])
+        assert len(pc.problems) == 1 and "ما ظهرت نافذته" in pc.problems[0] and "open_not_front" not in pc.problems[0]
+
+    play(
+        monkeypatch, script, {"press control+n": "open_not_front: the program that was opened has not shown its window"}
+    )

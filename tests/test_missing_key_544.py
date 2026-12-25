@@ -51,15 +51,35 @@ def test_spoken_request_without_key_says_no_key_not_speech_failure(monkeypatch):
     _clear_keys(monkeypatch)
 
     async def run():
-        cfg = Config(provider="anthropic:claude-haiku-5-5", decider="local", stt="fake:open the Downloads folder")
+        # A job for the model on every platform, and long enough for the fake
+        # recognizer to give all its words: a direct command needs no key.
+        said = "write a short reply to this email"
+        cfg = Config(provider="anthropic:claude-haiku-5-5", decider="local", stt=f"fake:{said}")
         async with _session(cfg, "dry-run") as (ws, s):
-            await s.listen(SPEECH)
+            await s.listen(SPEECH * 900)
             err = await _next_error(ws)
             assert err == {
                 "code": "missing_key",
                 "message": "No key for Anthropic. Add it in Settings > Models, or export ANTHROPIC_API_KEY=<your key>.",
             }
             assert s.job is None
+
+    asyncio.run(run())
+
+
+def test_open_alone_is_asked_about_on_windows_without_any_key(monkeypatch):
+    """ "open" with nothing to open: the code asks, and that takes no model."""
+    _clear_keys(monkeypatch)
+
+    async def run():
+        cfg = Config(provider="anthropic:claude-haiku-5-5", decider="local", stt="fake:open")
+        async with _session(cfg, "dry-run") as (ws, s):
+            s.platform = "windows"
+            await s.listen(SPEECH)
+            async with asyncio.timeout(5):
+                while (ev := json.loads(await ws.recv()))["type"] != "say":
+                    assert ev["type"] != "error", ev
+            assert ev["data"]["text"] == "What shall I open?"
 
     asyncio.run(run())
 

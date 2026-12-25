@@ -126,3 +126,22 @@ def test_where_do_i_click_is_shown_and_not_done(monkeypatch):
 
     built = play(monkeypatch, script, planner="\n".join([*marks, 'done "وريتك"', ""]))
     assert "circle X Y R" in str(built[0])
+
+
+def test_a_slow_window_is_said_to_be_slow_not_empty(monkeypatch):
+    """The program in front did not answer its reader: never "no buttons"."""
+
+    async def script(pc):
+        ready(pc, button("Sort", 10), button("View", 60))
+        await pc.ask("ورني الأرقام")
+        pc.slow = True
+        assert await pc.ask("1") == []
+        assert "بطيء" in pc.problems[-1]
+        assert await pc.ask("ورني الأرقام") == []
+        assert "بطيء" in pc.said[-1] and "ما لقيت" not in pc.said[-1]
+        pc.slow = False
+        await pc.ask("ورني الأرقام")
+        assert await pc.ask("1") == ["press #1"]
+        assert all(0 < ms < 5000 for ms in pc.waits), "the client is told how long the brain waits"
+
+    play(monkeypatch, script)

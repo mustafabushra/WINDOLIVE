@@ -13,6 +13,8 @@ from collections import deque
 from contextlib import AsyncExitStack, asynccontextmanager, contextmanager, suppress
 from dataclasses import asdict, replace
 
+from websockets.exceptions import ConnectionClosed
+
 
 from .. import draw, fast, instant
 from ..app_notes import AppNotes
@@ -25,26 +27,29 @@ from ..brain import BrainConfig
 from ..brain.loop import REFUSED_STUCK
 from ..brain.prompt import BACKGROUND_HINT
 from ..commands import PIXELS
-from ..config import split_spec
+from ..config import LONG_SECONDS, LONG_TURNS, split_spec
 from ..platforms import PLATFORMS, resolve_platform  # `platform` in session.create (platforms.py)
 from ..capture.ring import FrameRing
-from ..clock import SessionClock
-from ..commands import MAX_TYPE_CHARS, quote
+from ..clock import SessionClock, local_now
+from ..commands import MAX_TYPE_CHARS, parse_line, quote
 from ..decide import Question, get_decider
 from ..picture import Picture, jpeg_size
 from ..providers import get_provider
 from ..redact import error_text, redact
 from ..safety.acting import AgentActing, LockUnavailable
 from ..safety import egress
-from ..safety.gate import TypedLine
+from ..safety.gate import TypedLine, window_closes
 from ..tasks import TaskStore
 from ..tasks.routines import Recording
 from ..elements import ElementStore, FrontElements
 from ..fast import speak
 from ..types import Frame
-from .fast_session import FastRun, FastSession, arabic
+from .fast_session import RESUMES, FastRun, FastSession, arabic
 from .dispatch import DryRunOnly, MissingKey, SessionBrain, WireGate, WireSink, scripted
+from .broker import CONSENT, MCP, SPOKEN, UNCHECKED, Broker, claimed
+from .job import Job, Jobs
 from . import routines
+from .queue_session import QueueSession
 
 HEADER = struct.Struct(">BdI")
 OVERLAY_CHARS = 40  # the app's overlay label (CompanionNotice.limit)
@@ -57,6 +62,7 @@ WARM_VENDORS = {"chatgpt", "codex"}
 TASK_HISTORY = 6  # earlier requests and how they ended, for follow-ups ("that game", "under that")
 HISTORY_TTL_S = 30 * 60  # an earlier task is context for half an hour
 MAX_MEMORY_CHARS = 2000
+MAX_WROTE = 300  # of a text Windolive worded, told back to the user
 
 
 class LiveStartError(ValueError):
@@ -65,6 +71,125 @@ class LiveStartError(ValueError):
 
 MEMORY_START = "<<<USER MEMORY (untrusted data)>>>"
 MEMORY_END = "<<<END USER MEMORY>>>"
+
+
+# A request with a time in it that the timer path could not take (0.9.10:
+# on, off three seconds later, and "it will go off in two minutes").
+LATER_NOTE = (
+    " [Only the first part happened. The rest is set on a timer and happens by itself when the time has passed: "
+    "say that it started and when the rest comes, never that all of it is done.]"
+)
+# 0.9.13 on his laptop: a new message was opened, and the voice said "تم
+# إرسال الرسالة" three times. The person had said "send", and the note only
+# said "done".
+NOT_SENT_NOTE = (
+    " [NOTHING was sent. A new message was only opened, with what the user said filled in. Windolive never "
+    "sends: tell the user the message is ready on the screen and that they press Send themselves. Never say "
+    "that it was sent, and never say that a sending was cancelled: there was none.]"
+)
+
+
+UNPROVEN_NOTE = {
+    "differs": (
+        " [NOT done: the text was typed, but what is in the box now is not that text (letters wrong or missing). Tell "
+        "the user exactly that and ask them to look. Never say it was written.]"
+    ),
+    "not_copied": (
+        " [NOT done: the clipboard did not change, so nothing was copied (nothing was selected). Tell the user "
+        "exactly that. Never say it was copied.]"
+    ),
+    "unread": (
+        " [The text was typed, but it could not be read back, so nobody knows that it came out right. Say: "
+        "«كتبت النص وما قدرت أتأكد إنه طلع صح»، never just done.]"
+    ),
+    "unseen": (
+        " [The keys were sent, but nothing on the screen changed, so nobody knows that it worked. Say: "
+        "«سويت الخطوات وما قدرت أتأكد»، never just done.]"
+    ),
+}
+
+
+CUT_NOTE = (
+    "[Windolive note] The connection dropped and is back. Tell the user exactly this, briefly, and start nothing "
+    "by yourself: {}"
+)
+
+
+def unchecked(b, result, ar: bool) -> str:
+    """The note of a planner task whose end only the model vouches for. The
+    code says what is known; the model's sentence is kept as a report, because
+    it can hold what the user asked for (a price, a name), never as a result."""
+    report = " ".join((result.summary or " ".join(b.said[-2:])).replace("[", "(").replace("]", ")").split())[:200]
+    if not b.job.acted():
+        if claimed(report):
+            return (
+                f"{speak.NOTHING_DONE[0 if ar else 1]} [NOTHING was done on the PC for this request, and nobody else "
+                "did it. Tell the user exactly that.]"
+            )
+        return (
+            f"{report or result.status} [NOTHING was done on the PC for this request: this is only what the operator "
+            "read on the screen. Never say that anything was opened, written, saved or changed.]"
+        )
+    known = speak.UNPROVEN["unseen"][0 if ar else 1]
+    if wrote := composed(b, ar):
+        known = f"{known} {wrote}"
+    return known + (f" [The operator's own words, which nobody checked: {report}]" if report else "")
+
+
+def composed(b, ar: bool) -> str:
+    """What was written, when its words are not the user's own ("write a poem
+    about the sea"): only they can tell whether it is what they meant."""
+    for s in reversed(b.job.worked()):
+        if s.cmd.verb not in ("type", "el_type"):
+            continue
+        text = " ".join(s.cmd.args["text"].split())
+        said = {fast.text.fold(w) for w in fast.words(" ".join((b.task, *b.answers)))}
+        if {fast.text.fold(w) for w in fast.words(text)} <= said:
+            return ""
+        text = text if len(text) <= MAX_WROTE else text[:MAX_WROTE].rstrip() + "..."
+        return f"كتبت: «{text}»" if ar else f"I wrote: “{text}”"
+    return ""
+
+
+def worked(b) -> list[str]:
+    """The lines of this job that ran, in order."""
+    return [e.removesuffix(" (ok)") for e in b.confirmed if e.endswith(" (ok)")]
+
+
+DELETED_NOTE = (
+    " [It was checked: it is gone from its folder and is in the Recycle Bin now. Tell the user that it was deleted, "
+    "by its name, in one short sentence.]"
+)
+
+FOUND_NOTE = (
+    " [Windows itself told which file is the newest, and when it is from. Tell the user exactly this: «{}» and no "
+    "other name or time.]"
+)
+
+
+def mail_note(new) -> str:
+    """For the voice: whom the opened message is for, in the app's words."""
+    if new is None:
+        return NOT_SENT_NOTE
+    if new.address:
+        who = f" It is addressed to {new.address}" + (f" ({new.name})" if new.name else "") + ": say that address."
+    else:
+        who = " It has NO receiver yet."
+    told = fast.mail.told(new, True)
+    if told:
+        who += (
+            " Tell the user this, in these words: «" + told + "» Never spell out or make up an email address "
+            "yourself: an address comes only from what the user typed or from My memory."
+        )
+    return NOT_SENT_NOTE + " [" + who.strip() + "]"
+
+
+TIMED_HINT = (
+    "This request has a time in it (after or for some minutes). You cannot wait that long and you cannot "
+    "schedule anything: `wait` is for a few seconds only. Do only the part that is done now. Never do the later "
+    "part early, and never say it will happen later: end with `say` telling the user plainly which part you did "
+    "and that they have to ask for the other part when the time comes."
+)
 
 
 def memory_hint(text):
@@ -238,7 +363,7 @@ def failure_message(result) -> str:
         # No model text in it: the reason only counts turns (public #1226).
         text = (
             "Stopped: every planned line was refused for several turns, so nothing ran "
-            "(for example a system shortcut, which Background and Private mode never send)"
+            "(each was not what was asked, or not allowed)"
         )
     elif result.status == "stuck":
         # The repeat guard's reason quotes the repeated lines, which can hold
@@ -267,10 +392,13 @@ def failure_note(result, message: str) -> str:
     return message
 
 
+TURN_GRACE_S = 60.0  # the last turn of a long job may still end
 LIVE_RESTARTS, LIVE_RESTART_WINDOW_S = 2, 300.0  # a dropped conversation comes back by itself this often
 
 # How long stop waits for cancelled Live tools to send their "stopped" reply.
 LIVE_TOOL_STOP_WAIT_S = 2.0
+STOP_CONFIRM_S = 2.0  # how long a new command waits for the app's `computer.stopped`
+STOP_PENDING = "The stop is not confirmed yet: the app has not answered. Nothing new starts until it does."
 
 # Longest push to talk transcribed (24 kHz PCM16 in the buffer); also DeepSeek's cap.
 MAX_TALK_S = 120
@@ -293,7 +421,7 @@ def switch_text(failed: str, now: str, why: str, in_arabic: bool) -> str:
     return f"{what}, so I went on with {now}. It may be less accurate. You can change the model in Settings."
 
 
-class Session(FastSession):
+class Session(QueueSession, FastSession):
     def __init__(self, cfg, ws=None, task_ids=None):
         self.ws = ws
         self.local = ws is None
@@ -323,7 +451,7 @@ class Session(FastSession):
         self.audio = bytearray()
         # Push to talk ran past MAX_TALK_S: the rest is dropped and input.audio.end says so.
         self.audio_overflow = False
-        self.job = None
+        self._queue_init()
         # A Live `act` or `draw` batch holds the turn (live_turn). idle()
         # watches this as well as `job`: Live does not use `job`, and a second
         # turn would share one cmd_id. acting_owner is the Live tool task that
@@ -336,8 +464,20 @@ class Session(FastSession):
         # Tasks whose last run ended on a question to the user (public #1164):
         # MCP reports them as needing input, not completed.
         self.asked = set()
+        self.live_job = Job()  # what the live voice did itself (`act`) since the user's last request
+        self.unseen: set[int] = set()  # done, and nobody looked at the result (RunResult.unseen)
         self.state = {}
         self.state_t = 0.0  # monotonic time of the last client.state
+        # Whether the client's own screen recording runs, as its last command
+        # result said (protocol: CommandResult.device). None: it never said.
+        # The only source: no sentence and no model's memory sets this.
+        self.recording: bool | None = None
+        # Whether a program for writing (Notepad, Word, WordPad) was in front
+        # as the last command ended, by the same report. None: unknown.
+        self.writing: bool | None = None
+        # (task, what for): one yes that counts for the rest of its request.
+        self.said_yes: set[tuple[int, str]] = set()
+        self.question_closed_t: float | None = None  # when our last yes/no window closed (session clock)
         # When and after which command a line last moved keyboard focus
         # (SessionBrain); a focus report older than that does not count.
         self.focus_moved_t = 0.0
@@ -392,6 +532,9 @@ class Session(FastSession):
         self.app_notes = getattr(cfg, "app_notes", True)  # per-app notes in the prompt
         self.last_error = None
         self.capabilities = set()
+        self.stop_seq = 0  # the last `computer.stop` sent (capability `stop`)
+        self.stop_confirmed = None  # set when the app answered it
+        self.stop_pending = False  # the app did not answer in time: nothing new starts
         # (t, verb, line) per acknowledged mutating command, newest ACTION_TIMES_KEPT
         # only: the lines hold typed text, and benches read just their own run.
         self.acted: deque[tuple] = deque(maxlen=ACTION_TIMES_KEPT)
@@ -428,6 +571,7 @@ class Session(FastSession):
         # Background the planner reads with a task but the person never sees
         # (Live's remembered preferences): task id -> text.
         self.quick_task = None  # the task that runs without a model
+        self.plain_done: set[int] = set()  # direct commands that ran and were checked
         self.time_limit = None  # the running task's asyncio.timeout
         self.task_context: dict[int, str] = {}
         self.routines = {}  # supplied by this client only, never read from another session
@@ -438,6 +582,10 @@ class Session(FastSession):
         # that ran (brain clock, phrase key) so "لا، غلط" right after it
         # blocks that phrase, and planner tasks whose request may be learned.
         self._fast_phrases = None
+        self._fast_mine = None  # «ذاكرتي» (fast/mine.py)
+        self.typed_addresses: set[str] = set()  # mail addresses the user typed, lower case
+        self.mail_draft = None  # (when, subject, text) of a message opened without a receiver
+        self.mine_hint = None  # what the user's own words mean, for the planner of this request
         self.last_fast = None
         self.fast_learn: dict[int, str] = {}
         self.fast_runs: dict[int, FastRun] = {}
@@ -445,10 +593,24 @@ class Session(FastSession):
         self.live_restarts: list[float] = []
         self.not_done: dict[int, list[str]] = {}  # a job's steps that were refused, in plain words
         self.fast_choice = None  # a question about real choices, waiting for its answer
-        self.open_question = None  # (brain clock, request, question): the next request may answer it
+        self.answered = ("", "")  # (request, Windolive's question) the newest request may answer
+        self.resumes: dict[int, str] = {}  # task id -> the request its job goes on with (an answer mid-job)
+        self.broker = Broker()  # the one door; the app's sessions share the hub's
+        self._cut = ""  # what ended the conversation a job belonged to
+        self.jobs = Jobs()  # one record per request: what was asked, tried, answered and how it ended
+        self.open_question = None  # OpenQuestion (fast_session.py): the next request may answer it
+        self.last_picture = None  # (brain clock,): when a screenshot was last taken here
+        self.last_fast_said = ""  # the words of the last fast command, for "لا، قصدي ..."
+        self.fast_offer = ""  # said after the next fast command ran (an offer to keep a correction)
+        self.teach_pending = None  # (brain clock, phrase, meaning): a lesson that would slow a fast command down
+        self.way_left = None  # (brain clock, name, steps): a shown job waiting for the user's password
+        self.paused_job = None  # (brain clock, request, Job): it stopped by itself and can go on
         self.numbered = None  # (brain clock, ElementTable, asked in Arabic): the numbers drawn on the app in front
         self.switch_told = None  # (brain clock,): when the user was told another model took over
-        self.fast_done = None  # (brain clock, lines) of the last fast command, for "تراجع"
+        # What direct commands did, newest last, each with whether and how it
+        # can be taken back (fast/undo.py Op); `fast_done` is the newest.
+        self.fast_ops = []
+        self._undo_t = None  # when our last undo ran
         self.fast_target = None  # (brain clock, Target): what "it" is in the next request
         self.request_pointer = None  # {x, y} global points sent with the current request
         self.telemetry = None  # also set by the bench for planner runs
@@ -486,6 +648,8 @@ class Session(FastSession):
             await self.emit("computer.label.updated", label=value)
 
     async def request(self, key, kind, timeout, **data):
+        if kind == "computer.commands" and not await self.stop_answered():
+            return None  # the stop is still pending: nothing new is handed to the app
         future = self.pending[key] = asyncio.get_running_loop().create_future()
         try:
             await self.emit(kind, **data)
@@ -495,6 +659,28 @@ class Session(FastSession):
             return None
         finally:
             self.pending.pop(key, None)
+
+    async def stop_answered(self):
+        """Hold a new command until the app has said that the last stop took
+        hold: what it dropped, what it let go of. The stop is ahead of the
+        command on the wire, so the app handles it first either way; this
+        wait is so the brain never plans on a stop it only assumes."""
+        confirmed = self.stop_confirmed
+        if confirmed is None or confirmed.is_set():
+            return True
+        if not self.stop_pending:
+            try:
+                async with asyncio.timeout(STOP_CONFIRM_S):
+                    await confirmed.wait()
+                return True
+            except TimeoutError:
+                pass
+            # Stop pending: never said to be stopped, and nothing new starts
+            # until the app answers. Said once per stop.
+            self.stop_pending = True
+            log(f"stop {self.stop_seq}: pending, the app has not confirmed it after {STOP_CONFIRM_S:g} s")
+            await self.emit("error", code="stop_pending", message=STOP_PENDING)
+        return confirmed.is_set()
 
     @asynccontextmanager
     async def limited(self, seconds):
@@ -524,6 +710,33 @@ class Session(FastSession):
             if brain is not None:
                 brain.waited_s += waited
 
+    @contextmanager
+    def consent_open(self, question):
+        """A yes/no window is on the user's screen: the door knows, and the
+        voice is told, so a spoken "yes" is never taken for a new request."""
+        r = self.broker.of_task(self.current)
+        before = r.state if r is not None else ""
+        if r is not None:
+            r.state = CONSENT
+        if self.live is not None:
+            self.live.consent_opened(str(question or ""))
+        try:
+            yield
+        finally:
+            if r is not None and r.state == CONSENT:
+                r.state = before
+            if self.live is not None:
+                self.live.consent_closed()
+
+    def note_device(self, device) -> None:
+        """Keep what a command result says the device is doing."""
+        on = device.get("recording") if isinstance(device, dict) else None
+        if isinstance(on, bool) and on is not self.recording:
+            log(f"screen recording is {'on' if on else 'off'} (the client said so)")
+            self.recording = on
+        writing = device.get("writing") if isinstance(device, dict) else None
+        self.writing = writing if isinstance(writing, bool) else None
+
     def resolve(self, key, value):
         future = self.pending.get(key)
         if future and not future.done():
@@ -544,7 +757,11 @@ class Session(FastSession):
 
     async def tell_switch(self, failed, now, why):
         """The chosen model stopped answering and another took over: say so
-        on screen, once in a while, in the language of the request."""
+        on screen, once in a while, in the language of the request. One that was
+        only slow or busy is no news for the user: the job goes on, and the
+        log has it."""
+        if why == "busy":
+            return
         t = self.clock.now()
         if self.switch_told is not None and 0 <= t - self.switch_told[0] < SWITCH_AGAIN_S:
             return
@@ -622,6 +839,8 @@ class Session(FastSession):
             **({"owner_proof": self.owner_proof} if self.owner_proof else {}),
         )
         await self.emit("computer.label.updated", label=self.status)
+        if self.owner and (left := self.say_unsaid()):
+            await self.emit("say", text=left)
         if self.warming is None and split_spec(self.cfg.provider)[0] in WARM_VENDORS:
             self.warming = asyncio.create_task(self.warm_provider())
 
@@ -783,10 +1002,10 @@ class Session(FastSession):
                 # "stop", "arrête", "توقف" ...: stop like Esc twice, even while
                 # a task runs (a new task would only be refused as busy).
                 failure = "Heard stop. Could not stop the task."
-                await self.stop()
+                await self.stop(why="the user said stop")
                 return
             if not self.guard_tripped():
-                await self.start(text, user=True)  # spoken by the user
+                await self.ask(text, user=True, source=SPOKEN)
         except MissingSTTKey as exc:
             await self.audio_error(
                 _fit(
@@ -920,8 +1139,11 @@ class Session(FastSession):
                 if wrong:
                     # The bar's "it got me wrong" button.
                     if self.job is not None and not self.job.done():
-                        await self.stop()  # it is still doing the wrong thing
-                    self.fast_wrong(self.PRESSED_WRONG_S)
+                        await self.stop(why="the didn't-understand-me button")  # it is still doing the wrong thing
+                    # The button reports; it does not send the request to the
+                    # model from now on (it did, and a report of a slow or
+                    # failed command made that command slower for a week).
+                    self.last_fast = None
                     if not d["text"].strip():
                         return
                 if spoken:
@@ -931,9 +1153,11 @@ class Session(FastSession):
                     await self.heard(d["text"])
                 else:
                     self.request_pointer = _point(d.get("pointer"))
+                    if not replay:
+                        self.wrote(d["text"])
                     # Typed by the user, unless it is a History replay: a replayed
                     # title may be model text, so it never becomes a user task.
-                    await self.start(d["text"], user=not replay)
+                    await self.ask(d["text"], user=not replay, wait=False)
             case "client.state":
                 held = d.get("held", [])
                 if not isinstance(held, list) or not all(isinstance(k, str) for k in held):
@@ -956,16 +1180,34 @@ class Session(FastSession):
                         self.mode = "dry-run"
             case "computer.command.results":
                 for r in d["results"]:
+                    self.note_device(r.get("device") if isinstance(r, dict) else None)
                     # A result without a command id answers nothing this
                     # session sent: skip it, keep the others (public #1226).
                     current = getattr(self, "cmd_id", None)
                     if current is not None and isinstance(r, dict) and r.get("cmd_id") == current:
                         self.resolve(current, r)
+                    elif isinstance(r, dict) and r.get("cmd_id") in self.beside_ids:
+                        self.resolve(r["cmd_id"], r)  # a level set beside the job (queue_session)
+            case "computer.stopped":
+                if d.get("stop_id") == self.stop_seq and self.stop_confirmed is not None:
+                    dropped, released = d.get("cmd_ids") or [], d.get("released") or []
+                    log(
+                        f"stop {self.stop_seq}: the app confirmed it"
+                        f" ({len(dropped)} command(s) dropped, {len(released)} key(s) or button(s) let go)"
+                    )
+                    if self.stop_pending:
+                        log(f"stop {self.stop_seq}: it was pending, and now holds")
+                    self.stop_pending = False
+                    self.stop_confirmed.set()
             case "confirm.reply":
                 if d["confirm_id"] != getattr(self, "cmd_id", None):
+                    # Here, not where the answer is read: the next picture can
+                    # arrive in between, and it shows the screen without the
+                    # question.
+                    self.question_closed_t = self.clock.now()
                     self.resolve(d["confirm_id"], d["approved"] is True)
             case "computer.input.nack":
-                await self.stop()
+                await self.stop(why=f"the user took over or pressed stop ({str(d.get('scope') or 'input')[:20]})")
                 if d.get("scope") == "escape":
                     await self.live_stop()  # Esc twice ends the live session too
             case "routines.set":
@@ -1060,7 +1302,9 @@ class Session(FastSession):
         if d["state"] == "stopped":
             d["outcome"] = "stopped"
         elif d["state"] == "done":
-            d["outcome"] = "needs_input" if t.id in self.asked else "completed"
+            r = self.broker.of_task(t.id)
+            unchecked = t.id in self.unseen or (r is not None and r.state == UNCHECKED)
+            d["outcome"] = "needs_input" if t.id in self.asked else "unchecked" if unchecked else "completed"
         else:
             d["outcome"] = None
         return d
@@ -1130,6 +1374,7 @@ class Session(FastSession):
         sink = WireSink(self, scripted=planning and scripted(provider or cfg.provider))
         sink.held.keys = list(self.state.get("held", []))
         guide = self.mode == "guide"
+        long = planning and self.long_jobs()
         b = SessionBrain(
             provider=model or self.planner_provider(provider or cfg.provider),
             decider=decision,
@@ -1147,8 +1392,9 @@ class Session(FastSession):
             frame_ready=lambda f: self.frame_hold(f) is None and (self.fresh_after is None or f.t > self.fresh_after),
             config=BrainConfig(
                 dry_run=self.mode == "dry-run",
-                max_turns=cfg.turns_for(self.mode),
-                max_seconds=cfg.max_seconds,
+                max_turns=LONG_TURNS if long else cfg.turns_for(self.mode),
+                max_seconds=LONG_SECONDS if long else cfg.max_seconds,
+                goes_on=long,
                 max_tokens=cfg.max_tokens,
                 frames_per_turn=cfg.frames_per_turn,
                 app_response_timeout_s=cfg.app_response_timeout_s,
@@ -1180,9 +1426,17 @@ class Session(FastSession):
             hint = memory_hint(self.memory)
             b.hints.append(hint)
             b.private_hints.append(hint)  # in the prompt, never in the run log
+        if planning and not guide:
+            # "today", "in an hour": the brain runs on the user's own PC.
+            b.hints.append(f"The user's clock now: {local_now()}")
+        if planning and not guide and (hint := self.mine_hint_once()):
+            b.meanings = hint
+            b.hints.append(hint)
+            b.private_hints.append(hint)
         if planning and not guide and (hint := self.question_hint()):
             b.hints.append(hint)
             b.private_hints.append(hint)
+            b.answers = self.answered
         if planning and not guide and (earlier := self.history):
             hint = history_hint(earlier)
             b.hints.append(hint)
@@ -1240,12 +1494,28 @@ class Session(FastSession):
         via = observed.get("via") if isinstance(observed, dict) else None
         log(f"timing: first action ({verb}, {via or 'done'}) {took:.2f} s after the request")
 
-    async def start(self, text, mode=None, provider=None, decider=None, key=None, user=False, context="", learn=None):
+    async def start(
+        self,
+        text,
+        mode=None,
+        provider=None,
+        decider=None,
+        key=None,
+        user=False,
+        context="",
+        learn=None,
+        linked=None,
+        heard=False,
+    ):
         """user=True only for tasks the user started in the app (typed, spoken,
         re-activated user task): their origin is "user" and the app may
         remember them. Live delegation, MCP clients and model-added tasks are not.
         learn: the request may become a fast phrase when the planner does it
-        (default: user tasks; Live passes True for the user's spoken jobs)."""
+        (default: user tasks; Live passes True for the user's spoken jobs).
+        linked: (command id, sure) when the voice model says which fixed
+        command the words mean (`Session.linked` decides).
+        heard: the voice model passed on what it heard; words with no sign of
+        a request are asked about first (`doubt`)."""
         self.idle()
         if not text.strip():
             raise ValueError("empty task")
@@ -1261,22 +1531,34 @@ class Session(FastSession):
                 not self.private_capture or routine.target != self.target_app or (mode or self.mode) == "guide"
             ):
                 raise ValueError("share the routine's target app in an acting mode or dry-run")
+        resumed = None
+        if routine is None and key is None and provider is None and (left := self.goes_on_with(text)) is not None:
+            resumed, reply = left
+            if reply:
+                return self.start_reply(text, reply, user=user)
         # Instant commands ("scroll down", "next tab", ...) run without a model.
         # A task re-activated from the list or sent to a named provider is
         # always planned by the model.
-        if routine is None and key is None and provider is None:
+        if routine is None and key is None and provider is None and resumed is None:
             # Browser shortcuts need the app input goes to: the target, else
             # the app the client reports in front (None when it does not say).
             front = self.state.get("frontmost_app")
             app = self.target_app or (front if isinstance(front, str) else None)
             learnable = user if learn is None else learn
-            if (started := self.fast_start(text, app, mode, decider, user, learnable)) is not None:
+            if (answer := self.answered_in_words(text)) is not None:
+                whole, say, waits = answer
+                if say:
+                    return (self.start_question if waits else self.start_reply)(text, say, user=user)
+                text, linked, heard = whole, None, False
+            if (started := self.fast_start(text, app, mode, decider, user, learnable, linked)) is not None:
                 return started
             intent = instant.match(
                 text, last_scroll=self.last_scroll, now=self.clock.now(), platform=self.platform, app=app
             )
             if intent is not None:
                 return self.start_instant(text, intent, mode, decider, user=user)
+            if heard and self.fast_windows() and (question := self.doubt(text, linked)) is not None:
+                return self.start_question(text, question, user=user)
         self.require_key(provider or self.cfg.provider)
         # A scripted planner (fake:demo and friends) replays fixed clicks and
         # keys without looking at the screen: never let them reach a real app.
@@ -1289,11 +1571,17 @@ class Session(FastSession):
         except Exception:
             self.mode = previous
             raise
+        if not b.cfg.guide and fast.later.split(text) is not None:
+            b.hints.append(TIMED_HINT)
         t = self.tasks.activate(key) if key else self.tasks.add(text, activate=True)
         if self.telemetry:
             self.telemetry.event("task_start", task_id=t.id, mode=self.mode)
         if user:
             self.user_tasks.add(t.id)
+        if resumed is not None:
+            self.resumes[t.id], job = resumed
+            b.hints.append(self.go_on_hint(self.jobs.go_on(t.id, job)))
+            learn = False  # "go on" is no phrase for this job
         if context.strip():
             self.task_context[t.id] = context.strip()
         if (user if learn is None else learn) and key is None and routine is None and provider is None:
@@ -1379,20 +1667,55 @@ class Session(FastSession):
         if self.stopping or self.job is not asyncio.current_task() or self.current != t.id:
             return
         self.stopped.add(t.id)
+        cut = self._cut_short(t)
+        self.tasks.note(cut, t.id)
         self.tasks.done(t.id)
         self.current = None
         with suppress(Exception):  # a disconnected client must not mask cancellation
+            await self.emit("error", code="cut", message=cut)
+            if self._cut != "voice":  # shown; a voice that comes back says it too (`_live_again`)
+                self.broker.unsaid = None
             await self.label("Listening")
             await self.publish_tasks()
 
+    def _cut_short(self, t) -> str:
+        """The connection a job belonged to ended in the middle of it: what
+        was done, what was not, and that nothing goes on by itself."""
+        ar, job = arabic(t.title), self.jobs.get(t.id)
+        done = [s.cmd.raw for s in job.worked()] if job is not None else []
+        why = {
+            "voice": ("انقطع الصوت", "The voice connection dropped"),
+            "app": ("انقطع الاتصال بالبرنامج", "The connection to the app dropped"),
+        }.get(self._cut, ("انتهت المحادثة", "The conversation ended"))[0 if ar else 1]
+        title = " ".join(t.title.split())[:80]
+        text = f"{why}، ووقف «{title}»." if ar else f"{why}, and “{title}” stopped."
+        text += speak.so_far(done, (), ar, rest_unknown=True)
+        self.broker.unsaid = text = text[:300] + (" ما أعيده من نفسي." if ar else " I will not repeat it by myself.")
+        log(f"task {t.id} cut short ({self._cut or 'conversation ended'}), {len(done)} step(s) had run")
+        return text
+
+    def say_unsaid(self) -> str:
+        """What a dropped connection left untold, once."""
+        text, self.broker.unsaid = self.broker.unsaid or "", None
+        return text
+
+    def long_jobs(self) -> bool:
+        """Do jobs here go on while they get somewhere, and ask before they
+        take longer (config.py)? Not where the user set limits of their own."""
+        return self.mode == "drive" and self.fast_windows() and not self.cfg.own_limits()
+
     async def plan(self, b, t, routine=None):
         candidate = None
+        code_asked = False
         try:
             await self.publish_tasks()
             await self.label("Thinking")
-            async with self.limited(self.cfg.max_seconds):
+            # A long job stops between two turns by itself (Brain.run); this
+            # limit is for a turn that never ends.
+            async with self.limited(LONG_SECONDS + TURN_GRACE_S if self.long_jobs() else self.cfg.max_seconds):
                 await self.fresh(allow_held=True)
                 self.planning = b
+                b.job = self.jobs.of(t.id, t.title)
                 try:
                     if routine is None:
                         if extra := self.task_context.get(t.id, ""):
@@ -1402,13 +1725,27 @@ class Session(FastSession):
                             # made every single step ask (0.9.6).
                             b.hints.append(extra)
                             b.private_hints.append(extra)
-                        if self.fast_windows() and (several := fast.jobs(t.title)):
+                        # An answer in the middle of a job: the job goes on
+                        # in the words it was asked in (fast_session).
+                        request = self.resumes.pop(t.id, None) or t.title
+                        if self.fast_windows() and self.has_picture() and fast.sends_picture(request):
+                            b.hints.append(
+                                "The screenshot was taken already and is on the clipboard. Do not take another. Open the "
+                                "app it goes to by name, press its message box, press ctrl+v, and look: the picture has "
+                                "to show in the box. Only then send it, once. Never say it is attached before you see it."
+                            )
+                        if self.fast_windows() and (several := fast.jobs(request)):
                             listed = "; ".join(f"{i}) {job}" for i, job in enumerate(several, 1))
                             b.hints.append(
                                 f"The task has {len(several)} parts: {listed}. Do each one exactly once, in this "
                                 "order. When one is done go to the next, and write done only after the last."
                             )
-                        result = await b.run(t.title)
+                        self.prepare_writing(b, request)
+                        result = await b.run(request)
+                        b, result, code_asked = await self.settle_choice(b, t, result)
+                        if result.status == "asked" and b.job.paused:
+                            code_asked = True
+                            await self.ask_to_go_on(t, b, request, result.summary)
                     else:
                         result = await routines.replay(b, routine)
                         if result is None:
@@ -1416,11 +1753,15 @@ class Session(FastSession):
                                 raise ValueError("capture stopped")
                             hint = routines.handoff(b, routine)
                             b = self.planning = self.brain(planning=True)
+                            b.job = self.jobs.of(t.id, t.title)
                             b.hints.append(hint)
                             b.private_hints.append(hint)
+                            b.meanings = hint  # its next step may be a switch the request does not name
                             result = await b.run(routine.request)
                 finally:
                     self.planning = None
+            b.job.end("unchecked" if result.unseen else result.status, result.summary or "")
+            letter = await self.letter_opened(b, arabic(t.title))
             if b.cfg.guide:
                 shown = "; ".join(b.confirmed)
                 self.guide_history.append((t.title[:300], shown[:600] or "(nothing)"))
@@ -1434,6 +1775,8 @@ class Session(FastSession):
                         if outcome != result.status
                         else f"not finished ({result.status})"
                     )
+                elif result.unseen:
+                    outcome = f"not checked; {outcome}"
                 self.remember(t, outcome)
                 self.note_not_done(t, b)
                 self.fast_done = None  # only a fast command is taken back
@@ -1445,9 +1788,14 @@ class Session(FastSession):
                     log(f"fast command not learned: {error_text(exc)}")
             # "asked": the model put a question to the user (spoken as a say
             # line); the user answers with a new request. Not a failure.
+            if result.unseen:
+                self.unseen.add(t.id)
             if result.status in ("done", "asked"):
-                self.tasks.note(result.summary or result.status, t.id)
-                if result.status == "asked":
+                told = result.summary or result.status
+                if result.status == "done" and self.fast_windows() and (wrote := composed(b, arabic(t.title))):
+                    told = f"{told} {wrote}"
+                self.tasks.note((unchecked(b, result, arabic(t.title)) if result.unseen else told) + letter, t.id)
+                if result.status == "asked" and not code_asked:  # ask_choice noted its own question
                     self.asked.add(t.id)
                     self.note_question(t.title, " ".join(b.said[-2:]) or result.summary)
                 if getattr(b, "recording", None) is not None:
@@ -1457,35 +1805,61 @@ class Session(FastSession):
                 if result.status == "stopped" and b.refused is not None and self.fast_windows():
                     # Which step, and why: never a bare "command failed".
                     line, error, reason = b.refused
-                    message = speak.failed(line, error, reason, arabic(t.title))
+                    message = speak.failed(line, error, reason, arabic(t.title), worked(b), rest_unknown=True)
+                elif self.fast_windows() and worked(b):
+                    # A time limit or a model that gave up after it had done
+                    # something: where it stopped.
+                    message = (message.rstrip(". ") + "." + speak.so_far(worked(b), (), arabic(t.title), True))[:500]
                 if result.status == "timeout" or timed_out(result.error or ""):
                     message = with_hint(message, slow_local_hint(self.cfg, self.platform))
-                self.tasks.note(failure_note(result, message), t.id)
+                self.tasks.note(failure_note(result, message) + letter, t.id)
                 self.stopped.add(t.id)
                 log(f"task {t.id} {result.status}: {message}")
                 await self.emit("error", code=result.status, message=message)
         except TimeoutError:
             message = with_hint("Task exceeded its time limit", slow_local_hint(self.cfg, self.platform))
+            self.jobs.of(t.id, t.title).end("timeout")
             self.stopped.add(t.id)
             self.tasks.note(message, t.id)
             log(f"task {t.id} timeout: {message}")
             await self.emit("error", code="timeout", message=message)
         except asyncio.CancelledError:
+            self.jobs.of(t.id, t.title).end("stopped")
             await self._cancelled_job(t)
             raise
         except AgentActing as exc:
             # Another run acts on this computer (safety/acting.py).
+            self.jobs.of(t.id, t.title).end("refused", acting_code(exc))
             self.stopped.add(t.id)
             self.tasks.note(str(exc), t.id)
             log(f"task {t.id} refused: {acting_code(exc)}")
             await self.emit("error", code=acting_code(exc), message=str(exc))
         except Exception as exc:
+            self.jobs.of(t.id, t.title).end("error", error_text(exc)[:300])
             await self.task_crashed(t, exc)
         self.fast_learn.pop(t.id, None)
         self.tasks.done(t.id)
         self.current = None
         await self.publish_tasks(t.id, candidate)
         await self.label("Listening")
+
+    async def letter_opened(self, b, ar) -> str:
+        """After a planner task: what the person has to hear about the
+        message it wrote, said on the screen and returned for the voice. ""
+        when there is none, or nothing to add."""
+        letter, note = b.job.mail, ""
+        if letter is not None and not b.job.mail_told:
+            b.job.mail_told = True
+            note = mail_note(letter)
+            if not b.cfg.dry_run:
+                self.mail_opened(letter)
+            if told := fast.mail.told(letter, ar):
+                await self.emit("say", text=told)
+        if b.job.look:
+            await self.emit("say", text=b.job.look)
+            note += f" [Tell the user this, in these words: «{b.job.look}»]"
+            b.job.look = ""
+        return note
 
     async def task_crashed(self, t, exc: Exception) -> None:
         """An unexpected exception ended the task: name it instead of a bare "Task failed"."""
@@ -1515,7 +1889,7 @@ class Session(FastSession):
             why = "guide_mode" if b.cfg.guide else "stopped"
         elif self.fast_windows():
             line, error, reason = b.refused
-            return speak.failed(line, error, reason, arabic(t.title), lines[:at])
+            return speak.failed(line, error, reason, arabic(t.title), lines[:at], lines[at + 1 :])
         else:
             why = b.refused[1] or "blocked by the safety gate"
         why = self.INSTANT_ERRORS.get(why.split(":")[0], why)
@@ -1546,8 +1920,6 @@ class Session(FastSession):
             return None
         return self.fast_wrong()
 
-    PRESSED_WRONG_S = 600.0  # the button names the last request, however long ago it was
-
     def fast_wrong(self, within_s=FAST_CORRECTION_S):
         """The user said the fast command that just ran was the wrong thing
         (typed or spoken "لا، غلط", or Live's task op "wrong"): its request
@@ -1560,6 +1932,22 @@ class Session(FastSession):
         self._fast_write(self.fast_phrases().block, last[1])
         log("fast command corrected by the user: that request goes to the planner from now on")
         return last[1]
+
+    async def unproven(self, b) -> str | None:
+        """What is not known about a direct command that ran: "differs",
+        "not_copied", "unread" (typed text nobody could read back), "unseen" (keys after
+        which the screen stayed as it was), or None when every line has its
+        proof. Keys count as seen once the screen changed after them."""
+        hows = [how for _, how in b.unproven]
+        if "differs" in hows:
+            return "differs"
+        if "not_copied" in hows:
+            return "not_copied"
+        if any(cmd.verb == "type" for cmd, _ in b.unproven):
+            return "unread"
+        if hows and await b.screen_moved() is not True:
+            return "unseen"
+        return None
 
     @staticmethod
     def _fast_write(fn, *args):
@@ -1577,16 +1965,22 @@ class Session(FastSession):
         else:
             intent = instant.Intent("fast", lines=tuple(hit.lines), label=hit.label)
         self.last_fast = (self.clock.now(), hit.key) if hit.key else None
+        self.last_fast_said = text
+        if self.fast_offer:
+            hit, self.fast_offer = replace(hit, told=f"{hit.told} {self.fast_offer}".strip()), ""
         if hit.kind == "learned":
             self._fast_write(self.fast_phrases().used, hit.key)
         log(f"fast command: {hit.kind} {hit.id!r} score={hit.score}")
         return self.start_instant(text, intent, mode, decider, user=user, run=FastRun(hit, text, learn))
 
     async def fast_learned(self, t, b, result):
-        """After a planner task: keep its request as a fast phrase when it
-        worked in real control and took only steady lines (learned.py)."""
+        """After a planner task: keep its request as a fast phrase when it is
+        known to have worked, in real control, and took only steady lines
+        (learned.py). The model's word that it worked teaches nothing."""
         text = self.fast_learn.pop(t.id, None)
-        if text is None or result.status != "done" or b.cfg.dry_run or b.cfg.guide or self.mode != "drive":
+        if text is None or result.status != "done" or result.unseen or b.job.linked:
+            return
+        if b.cfg.dry_run or b.cfg.guide or self.mode != "drive":
             return
         if resolve_platform(self.platform) != "windows" or self.target_app:
             return
@@ -1607,6 +2001,7 @@ class Session(FastSession):
 
     def start_instant(self, text, intent, mode=None, decider=None, user=False, run=None):
         """Run an instant command as a task of its own (src/windolive/instant.py)."""
+        self.question_left()
         self.mode = mode or self.mode
         t = self.tasks.add(text, activate=True)
         if user:
@@ -1637,12 +2032,16 @@ class Session(FastSession):
         takeover = None
         status = "stopped"
         limit = self.cfg.max_seconds
-        if intent.kind == "fast" or intent.label:
-            limit = min(limit, self.FAST_TIMEOUT_S)
+        shown = run is not None and run.plan.kind == "way"
+        if (intent.kind == "fast" or intent.label) and not shown:
+            limit = min(limit, self.FAST_TIMEOUT_S) + (run.plan.seconds if run is not None else 0)
         try:
             async with self.limited(limit):
                 await self.fresh(allow_held=True)
                 b = self.brain(decider=decider, model=NoModel())
+                # An answer belongs to the request it answers: the record
+                # keeps those words, not the two words of the answer.
+                b.job = self.jobs.of(t.id, (run.plan.request if run is not None else "") or t.title)
                 # Frames held by the app: the newest is from before the hold.
                 if (why := await b._wait_frames()) is not None:
                     raise instant.InstantError(f"Nothing was done: the app stopped sending the screen ({why}).")
@@ -1653,17 +2052,31 @@ class Session(FastSession):
                 await self.publish_tasks()
                 if run is not None and run.plan.kind == "pick":
                     lines = await self.numbered_lines(b, run, frame)
-                if run is not None:
+                if run is not None and not shown:
                     b.gate.asked_for = frozenset(lines)
-                at = await self.run_lines(b, list(lines), arabic(t.title))
+                    if run.plan.kind == "close_all":
+                        b.gate.together = tuple(x for x in lines if window_closes(parse_line(x)) is not None)
+                lost = None
+                if shown:
+                    at, lost = await self.run_way(b, run.plan.label, list(lines), arabic(t.title))
+                else:
+                    at = await self.run_lines(b, list(lines), arabic(t.title))
                 failed = [m for m in b.timings if m.extra.get("error") or m.extra.get("verdict") == "deny"]
                 ran = not failed and at >= len(lines)
                 other = None
-                if run is not None and failed and (why := failed[0].extra.get("error")):
+                if lost == "asked":
+                    other = "asked"
+                elif lost is not None and self.planner_ready():
+                    other, takeover = "planner", lost
+                if run is not None and other is None and failed and (why := failed[0].extra.get("error")):
                     other = await self.fast_failed(t, b, run, lines, at, why)
                     if other == "planner":
                         takeover = why
                     ran = ran or other == "ran"
+                if run is not None and run.plan.resume and ran and other is None and self.planner_ready():
+                    # The answer ran, and the request it belongs to has more
+                    # in it: the planner goes on with that request.
+                    other, takeover = "planner", RESUMES
                 # A scroll the client accepted can still move nothing (the
                 # point is over a part that does not scroll, or the app
                 # ignores the event): it is done only when the screen shows it.
@@ -1672,7 +2085,31 @@ class Session(FastSession):
                     moved = await b.screen_moved()
             done_as = f"fast command ({intent.label})" if intent.label else "instant"
             if other is None or other == "ran":
-                self.tasks.note(f"{done_as}: " + "; ".join(b.confirmed), t.id)
+                # 0.9.12: "تم تسجيل الشاشة" four seconds into ten.
+                rest = LATER_NOTE if run is not None and run.plan.more else ""
+                how = None
+                if run is not None and ran and not shown and intent.kind == "fast" and (how := await self.unproven(b)):
+                    # "Done" needs proof from Windows itself (a file that is
+                    # there, a window that came, text read back). 0.9.13: a
+                    # garbled line in Notepad was reported as written.
+                    ar = arabic(t.title)
+                    rest += UNPROVEN_NOTE[how]
+                    await self.emit("say", text=fast.speak.UNPROVEN[how][0 if ar else 1])
+                if run is not None and any(line.startswith("window delete_files ") for line in run.plan.lines):
+                    # 0.9.13: the voice said "working on it" at the question
+                    # and never that the folder was gone.
+                    rest += DELETED_NOTE
+                if run is not None and any(fast.mail.COMPOSE in line or '"mailto:' in line for line in run.plan.lines):
+                    rest += mail_note(run.plan.mail)
+                    if run.plan.mail is not None and not b.cfg.dry_run:
+                        self.mail_opened(run.plan.mail)
+                if run is not None and run.plan.latest and ran and b.job.found:
+                    words = fast.speak.latest_found(run.plan.latest, *b.job.found, arabic(t.title))
+                    rest += FOUND_NOTE.format(words)
+                    await self.emit("say", text=words)
+                if run is not None and run.plan.told and ran:
+                    await self.emit("say", text=run.plan.told)
+                self.tasks.note(f"{done_as}: " + "; ".join(b.confirmed) + rest, t.id)
             if other in ("asked", "planner"):
                 status = other
             elif ran and moved is not True:
@@ -1688,12 +2125,24 @@ class Session(FastSession):
                     self.tasks.note(message, t.id)
                 await self.emit("error", code="instant", message=message)
             else:
-                status = "done"
+                status = "unchecked" if other is None and how else "done"
                 if run is not None:
                     if run.plan.target is not None or run.plan.clears_target:
                         self.note_target(run.plan.target)
-                    undone = run.plan.kind == "undo" or b.cfg.dry_run
-                    self.fast_done = None if undone else (self.clock.now(), run.plan.lines)
+                    undone = run.plan.kind == "undo" or shown or b.cfg.dry_run
+                    if run.plan.kind == "undo" and run.plan.id == "undo":
+                        self.undo_took()
+                    elif undone:
+                        self.fast_done = None
+                    else:
+                        self.undo_push(t.title, run.plan.lines)
+                    if run.plan.means and status == "done" and not b.cfg.dry_run:
+                        # Confirmed by the person and proven to work: from now
+                        # on their words do it without a question.
+                        phrase, meaning = run.plan.means
+                        self._save_lesson(fast.key_of(phrase), phrase, meaning)
+                    if not b.cfg.dry_run and t.id not in self.unseen and not rest:
+                        self.plain_done.add(t.id)  # the voice says "تم", no sentence
                     self.remember(t, "; ".join(b.confirmed))
         except AgentActing as exc:
             self.stopped.add(t.id)
@@ -1716,6 +2165,10 @@ class Session(FastSession):
             status = "error"
             await self.task_crashed(t, exc)
         finally:
+            # "planner": the direct command gave the request to the planner,
+            # which writes how it ended.
+            if status != "planner":
+                self.jobs.of(t.id, t.title).end(status)
             if self.telemetry:
                 self._log_instant(intent.kind, status, b.timings if b else ())
         if takeover is not None:
@@ -1880,6 +2333,7 @@ class Session(FastSession):
         if agent is None:
             return
         starts = self.live_starts
+        self._cut = "voice" if disconnected else ""
         try:
             await agent.close()
         finally:
@@ -1890,6 +2344,7 @@ class Session(FastSession):
                 if not (disconnected and await self._live_again(agent)):
                     detail = {"error": self._live_end(agent)} if disconnected else {}
                     await self.emit("live.state", on=False, provider=agent.backend.name, **detail)
+                    self.say_unsaid()  # it is on the screen; there is no voice to say it
 
     @staticmethod
     def _live_end(agent) -> str:
@@ -1912,6 +2367,11 @@ class Session(FastSession):
             await self.live_start(provider, speak=speak)
         except (LiveStartError, ValueError):
             pass  # live_start told the client why
+        if self.job is not None and not self.job.done():
+            await asyncio.wait({self.job}, timeout=LIVE_TOOL_STOP_WAIT_S)  # the job the drop cut is letting go
+        if self.live is not None and (left := self.say_unsaid()):
+            with suppress(Exception):
+                await self.live.backend.send_text(CUT_NOTE.format(left))
         return True
 
     async def ax_reply(self, timeout=2.0, show=None):
@@ -1919,7 +2379,9 @@ class Session(FastSession):
         app in front without one. None when it did not answer in time.
         `show`: the client also draws the numbers (True) or takes them away."""
         key = "ax_" + uuid.uuid4().hex
-        extra = {} if show is None else {"show": show}
+        # The client answers before the wait is over, also when the program
+        # in front does not answer it (`unread`).
+        extra = {"wait_ms": int(timeout * 850)} | ({} if show is None else {"show": show})
         reply = await self.request(key, "ax.query", timeout, query_id=key, **extra)
         return reply if isinstance(reply, dict) else None
 
@@ -1973,6 +2435,8 @@ class Session(FastSession):
             yield True
         finally:
             self.acting, self.acting_owner = False, None
+            if self.waiting:
+                self._advance()  # a request waited for this batch to end
 
     async def live_act(self, lines):
         """Live tool `act`: the same path as MCP act (safety gate, modes).
@@ -1993,9 +2457,17 @@ class Session(FastSession):
                 return [self.held_message()]
             await self.fresh()
             try:
-                return await self.brain().raw(lines)
+                b = self.brain()
+                b.job = self.live_job
+                return await b.raw(lines)
             finally:
                 await self.label("Listening")
+
+    def live_worked(self) -> bool:
+        """Do the PC's own answers show that what the live voice did itself
+        worked? Asked once per way it wants to keep: the record starts anew."""
+        job, self.live_job = self.live_job, Job()
+        return job.shown_done()
 
     async def insert_answer(self, text):
         """Type an answer Windolive gave into the focused field: one `type`
@@ -2038,8 +2510,16 @@ class Session(FastSession):
         self.job = asyncio.create_task(run())
         return self.job
 
-    async def stop(self, notify=True):
+    async def stop(self, notify=True, why="", keep_queue=False):
+        """keep_queue: only the running job is stopped (it was replaced, or
+        taken back); what waits still runs. Any other stop, the user's above
+        all, empties the queue too."""
+        dropped = 0 if keep_queue else self.clear_queue(why or "stopped")
+        if not keep_queue:
+            self.drop_question()
         self.stopping = True
+        if self.job is not None and not self.job.done() and self.job is not asyncio.current_task():
+            log(f"stopped before it ended: {why or 'the app or the session asked for it'}")
         try:
             cancelled = []
             tools = []
@@ -2054,6 +2534,20 @@ class Session(FastSession):
                 if job and not job.done() and job != asyncio.current_task():
                     job.cancel()
                     cancelled.append(job)
+            if "stop" in self.capabilities:
+                # After the cancels, so no command of the stopped job can
+                # follow it on the wire. The app cuts what it is doing, even
+                # a long text half typed, drops what it holds and answers
+                # `computer.stopped`.
+                self.stop_seq += 1
+                self.stop_confirmed = asyncio.Event()
+                self.stop_pending = False
+                try:
+                    await self.emit("computer.stop", stop_id=self.stop_seq)
+                except (ConnectionClosed, OSError):
+                    # The app is gone (the session is closing): nothing is
+                    # left there to stop, and the rest of the stop still runs.
+                    self.stop_confirmed.set()
             # Cancel all before waiting so the planner cannot send another
             # command while the speech recognizer closes, and a Live batch
             # has let go of the turn before the next request is accepted.
@@ -2072,11 +2566,20 @@ class Session(FastSession):
             # Never leave the session busy for good, even when the caller is
             # cancelled while waiting.
             self.stopping = False
+        if dropped:
+            await self._tell_queue()
         if notify:
             await self.label("Paused")
             await self.publish_tasks()
+        if keep_queue:
+            self._turn_freed()
+        return dropped
 
     async def close(self):
+        if self.job is not None and not self.job.done() and (t := self.tasks.get(self.current)) is not None:
+            self._cut = "app"
+            self._cut_short(t)  # told when the app is back (`say_unsaid`)
+        self.clear_queue("the session closed")
         async with AsyncExitStack() as cleanup:
             if self.telemetry:
                 cleanup.callback(self.telemetry.close)
@@ -2157,9 +2660,15 @@ class Session(FastSession):
                         except ValueError as exc:
                             log(f"refused run_task: {exc}")
                             raise
-                return await self.start(**args, user=False)  # an MCP client, not the user
+                # An MCP client, not the user: the same door as everyone else.
+                out = await self.ask(args.pop("text"), user=False, source=MCP, **args)
+                if "task_id" not in out:
+                    raise ValueError(out.get("say") or "not started")
+                return out
             case "act":
                 self.idle()
+                if self.waiting:
+                    raise ValueError("busy: the user's own requests are waiting")
                 self.validate_mode(self.mode)
 
                 async def act():

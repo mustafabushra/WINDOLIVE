@@ -20,6 +20,8 @@ use crate::cmdlog::Log;
 use crate::i18n::{self, tr};
 
 static LOG: Mutex<Log> = Mutex::new(Log::new());
+/// The record that outlives the app (`crate::history`), open for adding.
+static HISTORY: Mutex<Option<std::fs::File>> = Mutex::new(None);
 static WINDOW: AtomicIsize = AtomicIsize::new(0);
 static INSTANCE: AtomicIsize = AtomicIsize::new(0);
 static FONT: AtomicIsize = AtomicIsize::new(0);
@@ -60,13 +62,50 @@ pub fn window() -> Option<HWND> {
     (v != 0).then_some(HWND(v as _))
 }
 
+/// Where the record that outlives the app is kept, next to app.log.
+pub fn history_path() -> std::path::PathBuf {
+    super::app::log_path().with_file_name(crate::history::FILE)
+}
+
+/// A run of the app starts: the record keeps the last few runs, and this
+/// one is opened under its version, date and time. A disk that refuses
+/// only means nothing is kept.
+pub fn start_history(version: &str) {
+    let path = history_path();
+    let old = std::fs::read_to_string(&path).unwrap_or_default();
+    let text = crate::history::started(&old, version, &today(), &local_time());
+    let file = std::fs::write(&path, text)
+        .ok()
+        .and_then(|()| std::fs::OpenOptions::new().append(true).open(&path).ok());
+    if let Ok(mut h) = HISTORY.lock() {
+        *h = file;
+    }
+}
+
+/// «آخر المشاكل», Clear: the record is emptied; this run goes on under its
+/// own head.
+pub fn forget_history(version: &str) {
+    let _ = std::fs::remove_file(history_path());
+    start_history(version);
+}
+
 /// Keeps a progress line of the run (from any thread).
 pub fn remember(line: &str) {
+    use std::io::Write;
     let at = local_time();
-    let (added, asked) = LOG
+    let (added, asked, last) = LOG
         .lock()
-        .map(|mut l| (l.push(line, &at, i18n::arabic()), l.just_asked()))
+        .map(|mut l| {
+            let added = l.push(line, &at, i18n::arabic());
+            (added, l.just_asked(), added.then(|| l.entries().pop()).flatten())
+        })
         .unwrap_or_default();
+    if let Some(e) = last
+        && let Ok(mut h) = HISTORY.lock()
+        && let Some(f) = h.as_mut()
+    {
+        let _ = writeln!(f, "{}", crate::history::line(&e));
+    }
     if added && asked {
         super::bar::state(|s| s.asked = true);
     }
@@ -91,9 +130,14 @@ pub fn today() -> String {
     format!("{:04}-{:02}-{:02}", t.wYear, t.wMonth, t.wDay)
 }
 
-/// The last request and what was done for it (`crate::missed`).
-pub fn last_request() -> Option<String> {
-    crate::missed::last_request(&LOG.lock().ok()?.entries(), i18n::arabic())
+/// Where the last request starts in the log (`crate::missed`).
+pub fn last_start() -> Option<usize> {
+    crate::missed::last_start(&LOG.lock().ok()?.entries())
+}
+
+/// The request that starts there and what was done for it.
+pub fn request_at(from: usize) -> Option<String> {
+    crate::missed::request_at(&LOG.lock().ok()?.entries(), from, i18n::arabic())
 }
 
 fn text() -> String {
@@ -127,7 +171,7 @@ pub fn open() {
         let instance = HINSTANCE(INSTANCE.load(Ordering::SeqCst) as _);
         let k = GetDpiForSystem().max(96) as f32 / 96.0;
         let px = |v: i32| (v as f32 * k).round() as i32;
-        let title = wide(&tr("Windolive: command log"));
+        let title = wide(&tr("Windolive: what it did"));
         let ex = if i18n::arabic() {
             WS_EX_LAYOUTRTL
         } else {

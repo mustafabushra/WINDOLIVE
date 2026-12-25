@@ -63,6 +63,7 @@ from dataclasses import dataclass
 from typing import Awaitable, Callable, Iterable, Sequence
 
 from ..commands import (
+    FOLDER_IN_FRONT,
     Command,
     command_element,
     describe_command,
@@ -74,7 +75,8 @@ from ..commands import (
 )
 from ..decide import base as q
 from ..decide.base import Answer, Decider, MalformedDecision
-from ..decide.local import BACKS_OUT, LocalDecider, normalize, readings, risky
+from ..decide.local import AGREES, BACKS_OUT, LocalDecider, normalize, readings, risky
+from ..open_links import opens_message
 from ..platforms import resolve_platform
 from ..types import Frame
 from .terminal import ask_line
@@ -822,6 +824,25 @@ WINDOWS_CONFIRM_COMBOS = [{"shift", "forwarddelete"}]
 # user is watching. Both ask, like a send.
 WINDOWS_SYSTEM_COMBOS = [{"cmd", "r"}, {"cmd", "l"}]
 SYSTEM_REASON = "opens Run or locks the PC"
+# Shut down, restart, sleep and sign out end what the user is doing, and work
+# nobody saved: they ask at any risk score, also with confirmations off. By
+# name on a button or menu item, and by letter in the Win+X menu, where U then
+# S puts the PC to sleep (0.9.9 live test: a guess, with no question).
+POWER_REASON = "turns the PC off, restarts it, puts it to sleep or signs out"
+_POWER_NAMES = re.compile(
+    r"(?:(?:update|install updates) and )?(?:sleep|hibernate|shut ?down|restart|sign ?out|log ?off)"
+    r"|(?:(?:ال)?تحديث و ?)?(?:ايقاف التشغيل|ايقاف تشغيل|اعاده التشغيل|اعاده تشغيل|تسجيل الخروج|(?:وضع )?السكون|سكون|(?:ال)?اسبات)",
+    re.I,
+)
+_MENU_MOVES = {"up", "down", "left", "right", "escape"}
+
+
+def power_name(name: str) -> bool:
+    """A button or menu item that turns the PC off, by its whole name."""
+    name = " ".join(re.sub(r"[ً-ْـ&]", "", name).split()).rstrip(".…")
+    return bool(_POWER_NAMES.fullmatch(re.sub("[أإآ]", "ا", name).replace("ة", "ه")))
+
+
 # Quitting an app and closing a window or tab can lose unsaved work and
 # whatever the window held, and the model cannot see what that is: these ask
 # at any risk score, like deleting, and also with confirmations off (the
@@ -1640,6 +1661,11 @@ class TypedLine:
 
     text: str = ""
     overflow: bool = False
+    # What the latest typing line wrote, for the question before a Return:
+    # `text` is everything since the last Return, across requests, and read
+    # as one glued sentence (0.9.16 on a laptop).
+    last: str = ""
+    power_menu: bool = False  # Win+X is open: a letter picks from it
 
 
 def line_after(text: str) -> str | None:
@@ -1696,7 +1722,7 @@ WINDOWS_SAFE_COMBOS = [{"control", key} for key in ("l", "t", "f", "c", "a", "z"
 # Closing one of these folders' windows loses nothing: no question.
 FOLDER_WINDOWS = {
     "downloads", "documents", "desktop", "pictures", "music", "videos", "file explorer",
-    "التنزيلات", "المستندات",
+    "التنزيلات", "المستندات", FOLDER_IN_FRONT,
 }  # fmt: skip
 # `window` is not in CHECK_VERBS: it only moves windows about, and its one
 # risky action (close) is a rule (window_closes).
@@ -1865,6 +1891,8 @@ def risk_answer(answers, name: str) -> Answer | None:
 # Ctrl+Z in File Explorer: the last move, copy, rename or delete there, which
 # may be the user's own from hours ago.
 UNDOES_FILES = "undoes the last change to files"
+EMPTIES_BIN = "empties the Recycle Bin for good"
+BINS_FILE = "puts a file or folder in the Recycle Bin"
 
 
 def window_closes(cmd: Command) -> str | None:
@@ -1898,6 +1926,9 @@ class SafetyGate:
         # The next Return goes to a browser's address bar (server/dispatch.py):
         # it opens a page or searches, and sends nothing to anybody.
         self.address_line = False
+        # The next Return goes to the page of a program for writing (Notepad,
+        # Word, WordPad), as the client reported: a new line, sent to nobody.
+        self.writer_page = False
         # The client's OS (session.create); None: the brain's own OS.
         self.platform = resolve_platform(platform)
         self.decider = decider
@@ -2020,17 +2051,47 @@ class SafetyGate:
             return Verdict("confirm", ESCAPED_REASON)
         return None
 
+    def powers(self, cmd: Command, targets: Sequence[dict] = ()) -> bool:
+        """The line may shut the PC down, restart it, put it to sleep or sign
+        out: a choice in the open Win+X menu, or a control with that name."""
+        if self.platform != "windows":
+            return False
+        if self.line.power_menu and (cmd.verb in TEXT_VERBS or cmd.verb == "press"):
+            keys = self.keys_down(cmd)
+            return cmd.verb in TEXT_VERBS or not (keys <= _MENU_MOVES or keys & CHORD_MODIFIERS)
+        if cmd.verb not in ("click", "double", "el_press", "press") or cmd.verb == "press" and not is_focus_key(cmd):
+            return False
+        return any(power_name(n) for el in self._elements(cmd, targets)[:1] for n in element_names(el))
+
+    def track_menu(self, cmd: Command, asked: bool) -> None:
+        """Is the Win+X menu open after this line? The user's yes covers the
+        whole way through it."""
+        if self.platform == "windows" and cmd.verb == "press" and self.keys_down(cmd) == {"cmd", "x"}:
+            self.line.power_menu = True
+        elif self.line.power_menu and (
+            asked
+            or cmd.verb in ("click", "double", "el_press", "open", "window")
+            or (cmd.verb == "press" and (keys := self.keys_down(cmd)) and ("escape" in keys or keys & CHORD_MODIFIERS))
+        ):
+            self.line.power_menu = False
+
     def rule_check(self, cmd: Command, held: Iterable[str] = ()) -> Verdict | None:
+        if self.line.power_menu and self.powers(cmd):
+            return Verdict("confirm", POWER_REASON)
         if why := window_closes(cmd):
             return Verdict("confirm", why)
         if cmd.verb == "window" and cmd.args.get("action") == "undo_files":
             return Verdict("confirm", UNDOES_FILES)
+        if cmd.verb == "window" and cmd.args.get("action") == "empty_bin":
+            return Verdict("confirm", EMPTIES_BIN)
+        if cmd.verb == "window" and cmd.args.get("action") == "delete_files":
+            return Verdict("confirm", BINS_FILE)  # always, and by its name
         if cmd.verb in TEXT_VERBS:
             text = cmd.args["text"]
             v = self.text_rules(text)
             if v is not None:
                 return v
-            if has_line_break(text):
+            if has_line_break(text) and not self._sets_text(cmd) and not self.writer_page:
                 # Typing this presses Return mid-text in whatever app has focus.
                 return Verdict("confirm", "multiline text presses Return")
             mods = self.held_keys(held) & CHORD_MODIFIERS
@@ -2088,11 +2149,18 @@ class SafetyGate:
     @staticmethod
     def _names_its_job(cmd: Command, targets: Sequence[dict]) -> bool:
         """Does what the line lands on say what it does? Not a control with no
-        name of any kind, and not the document or picture around a point."""
+        name of any kind, not the window, document or picture around a point,
+        and not a bare "OK": what it agrees to stands somewhere else."""
         els = SafetyGate._elements(cmd, targets)
         if not els:
             return True  # only `under`: a name is all it holds
-        return bool(element_names(els[0])) and els[0].get("role") not in ("document", "image")
+        el = els[0]
+        shown = [n for k in ("title", "label", "placeholder", "help") if (n := normalize(str(el.get(k) or "")).strip())]
+        return (
+            bool(shown)  # an id ("button_7") is the program's own, not a name
+            and el.get("role") not in ("document", "image", "window", "group")
+            and not all(AGREES.match(n) for n in shown)
+        )
 
     @staticmethod
     def floor(cmd: Command, under: str = "", targets: Sequence[dict] = ()) -> str:
@@ -2140,6 +2208,41 @@ class SafetyGate:
         what = element_describe(el)
         return f"focuses {what}" if cmd.verb == "el_press" else f"one line into {what}"
 
+    def _sets_text(self, cmd: Command) -> bool:
+        """Lines of text written into a document on Windows (`type #N`): the
+        client puts them into the document itself (UI Automation) and presses
+        no key, so a line break sends nothing. The one exception is its own:
+        the page of a word processor it has recognised (Word, Notepad,
+        WordPad: launch.rs `writes`) and seen with the keyboard focus, where
+        Return is a new line. A field, a last line break and anything that
+        reads like a chat or a terminal ask as before."""
+        el = command_element(cmd) if self.platform == "windows" and cmd.verb == "el_type" else None
+        if not el or el.get("role") != "document" or has_line_break(cmd.args["text"][-1:]):
+            return False
+        return not any(CHAT_LIKE.search(n) or TERMINAL_LIKE.search(n) for n in element_surroundings(el))
+
+    def _says_it_all(self, cmd: Command, targets: Sequence[dict], target: str) -> str | None:
+        """What the offline word list judges for a line that cannot send,
+        delete or pay by itself, whatever the task says: opening an app,
+        taking a picture, pasting, and one plain line written into a named
+        field. The step that does send asks when it comes. None: every other
+        line is judged with its task. In the 0.9.8 live test "send" in the
+        request made each of these ask, three questions for one message."""
+        if self.platform != "windows":
+            return None
+        if cmd.verb == "press":
+            keys = set(cmd.args["keys"])
+            return f"Proposed action: {cmd.raw}" if "printscreen" in keys or keys == {"control", "v"} else None
+        if cmd.verb == "open":
+            return f"Proposed action: {cmd.raw}"
+        if cmd.verb == "el_type" and (
+            (plain_line(cmd.args["text"]) and self._names_its_job(cmd, targets))
+            or (self._sets_text(cmd) and plain_line(re.sub(r"\r?\n", " ", cmd.args["text"])))
+        ):
+            # Not the words written: "I sent it to you" sends nothing.
+            return f"Proposed action: write into{target}"
+        return None
+
     async def risk(
         self, cmd: Command, frame: Frame | None, context: str, under: str = "", targets: Sequence[dict] = ()
     ) -> tuple[float | None, float, str]:
@@ -2154,6 +2257,23 @@ class SafetyGate:
         t0 = time.perf_counter()
         answers = None
         backend = ""
+        alone = self._says_it_all(cmd, targets, target)
+        # What the word list judges, whether it is the decider or steps in for
+        # one. It cannot weigh a task, it only finds "send" or "clear" in it.
+        # With an element it knows what is pressed or typed into (button
+        # "Send"), so the action alone decides and "send Bob the report" does
+        # not make every element step ask (0.9.18: with "clear" in the
+        # request, each key of the Calculator did). A pixel click, `press
+        # return` or plain typing says nothing about its target: then the task
+        # decides, so a click that may hit Send or Pay in a send/pay task asks.
+        # Space and Return keep the task too even with a known focus:
+        # Return in a compose box sends ("send Bob the report").
+        # So does an element that names nothing: a bare icon button may be Send,
+        # and the page around a control the app did not list says only its title.
+        known = bool(what) and self._names_its_job(cmd, targets)
+        about = alone or (text if not known or is_focus_key(cmd) else action)
+        if self.decider is not None and getattr(self.decider, "name", "") == self.fallback.name:
+            text = about
         if self.decider is not None:
             try:
                 # asyncio.timeout, not wait_for: a turn the brain cancels must
@@ -2181,21 +2301,11 @@ class SafetyGate:
             if score is None or not getattr(self.decider, "text_only", False):
                 ms = (time.perf_counter() - t0) * 1000
                 return score, ms, backend
-        # The keyword heuristic cannot see the screen. With an element it
-        # knows what is pressed or typed into (button "Send"), so the
-        # action alone decides and "send Bob the report" does not make
-        # every element step ask. A pixel click, `press return` or plain
-        # typing says nothing about its target: then the task decides,
-        # so a click that may hit Send or Pay in a send/pay task asks.
-        # Space and Return keep the task too even with a known focus:
-        # Return in a compose box sends ("send Bob the report").
         # A text-only decider cannot see a pixel target either (it scored
-        # `click 812 640` in "reply to Bob" 0.03), so it never scores below this.
+        # `click 812 640` in "reply to Bob" 0.03), so it never scores below
+        # the word list.
         decided = score if answers is not None else None
-        # So does an element that names nothing: a bare icon button may be Send,
-        # and the page around a control the app did not list says only its title.
-        known = bool(what) and self._names_its_job(cmd, targets)
-        answers = await self.fallback.decide([question], text=text if not known or is_focus_key(cmd) else action)
+        answers = await self.fallback.decide([question], text=about)
         backend = backend or "local"
         ms = (time.perf_counter() - t0) * 1000
         a = risk_answer(answers, question.name)
@@ -2248,10 +2358,17 @@ class SafetyGate:
         v = self.rule_check(cmd, held)
         if v is not None and v.action == "deny":
             return v
+        if self.powers(cmd, targets):
+            return Verdict("confirm", POWER_REASON)
         if v is None and self.needs_risk_check(cmd, held):
             why = self.fast_allow(cmd, held) if allow_fast else None
             if why is not None:
                 return Verdict("allow", f"fast path: {why}", None, 0.0, "fast path", fast=True)
+            if self.platform == "windows" and cmd.verb == "open" and opens_message(cmd.args["text"]):
+                # Its words are the message's, not what the line does: "delete"
+                # or "pay" in a letter is no risk. The person sends it (his
+                # choice, 2026-12-25). Any other link is judged below.
+                return Verdict("allow", "opens a message for the user to send", None, 0.0, "rule")
             score, ms, backend = await self.risk(cmd, frame, context, under, targets)
             floor = self.floor(cmd, under, targets)
             # Off ("ask only before risky steps"), Return still asks after
@@ -2260,10 +2377,16 @@ class SafetyGate:
             sends_typed = (
                 presses_return(cmd) and (bool(self.typed_line.strip()) or self.typed_overflow) and not self.address_line
             )
-            unknown = self.ask_unknown_focus or sends_typed
+            # What has focus is known when the client says a writing program
+            # is in front: its page, where Return is a new line.
+            breaks = (
+                cmd.verb in TEXT_VERBS and has_line_break(cmd.args["text"]) and not _tab_then_press(cmd.args["text"])
+            )
+            page = self.writer_page and (presses_return(cmd) or breaks)
+            unknown = (self.ask_unknown_focus or sends_typed) and not page
             if unknown and not floor and presses_focus(cmd) and not command_element(cmd) and not targets and not under:
                 floor = "the focused element is unknown"
-            if not floor and presses_return(cmd):
+            if not floor and presses_return(cmd) and not page:
                 # A known text field with focus is no reason to trust the
                 # score: Return in a chat composer sends, and a low score let
                 # it run (dev #353). It asks like unknown focus does, unless
@@ -2326,6 +2449,8 @@ class SafetyGate:
             v = Verdict(
                 "confirm", "a key or mouse button is held (fast path withdrawn)", None, v.decision_ms, v.backend
             )
+        if v.action == "confirm" and v.reason == POWER_REASON:
+            return v  # also with confirmations off
         if v.action == "confirm" and not self.confirmations:
             closes = self.closes(cmd)
             if closes:
@@ -2354,11 +2479,13 @@ class SafetyGate:
         if cmd.verb in TEXT_VERBS and not self.chords():
             line = self.typed_line + cmd.args["text"]
             rest = line_after(line)
+            self.line.last = cmd.args["text"] if rest is None else rest
             if rest is not None:
                 line, self.typed_overflow = rest, False
         elif self.enters_line(cmd):
             if not self.typed_line.endswith("\\"):
                 self.typed_line, self.typed_overflow = "", False
+                self.line.last = ""
                 return
             line = self.typed_line + "\n"  # a backslash continues the line
         elif cmd.verb == "press" and cmd.args["keys"] == ["delete"]:
@@ -2393,6 +2520,7 @@ class SafetyGate:
     async def finalize(self, cmd: Command, v: Verdict) -> Verdict:
         """Ask the user for confirmation in command order."""
         v = self.ordered_verdict(cmd, v)
+        power = v.reason == POWER_REASON
         if v.action == "confirm" and self.live:
             ok = False
             if self.confirm is not None:
@@ -2413,6 +2541,7 @@ class SafetyGate:
                 else:
                     self.held.discard(cmd.args["key"])
             self.track_line(cmd)
+            self.track_menu(cmd, power)
         return v
 
 

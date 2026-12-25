@@ -29,6 +29,7 @@ def test_msi_uses_literal_checkout_paths(tmp_path, checkout):
     client = pe(["KERNEL32.dll"])  # a client the import check passes
     exe.write_bytes(client)
     exe.with_name("windolive-app.exe").write_bytes(client)  # the Start menu app
+    exe.with_name("windolive-page-bridge.exe").write_bytes(client)  # the browser extension's bridge
     stage = script.parent / "out/stage"
     stage.mkdir(parents=True)
     stale = stage / "stale.txt"

@@ -74,6 +74,11 @@ pub fn stop_used_up() {
     STOP_ONCE.store(false, Ordering::SeqCst);
 }
 
+/// A stop is waiting for the task, which has not begun to look for one.
+pub fn stop_waits() -> bool {
+    STOP_ONCE.load(Ordering::SeqCst) || closing()
+}
+
 pub fn closing() -> bool {
     CLOSING.load(Ordering::SeqCst)
 }
@@ -97,6 +102,8 @@ fn check_missed() {
         .map(|mut w| w.missed(last_input, LAST_SEEN.load(Ordering::SeqCst), now()))
         .unwrap_or(false);
     if missed {
+        // It counts as a key, though no key was seen: the log tells them apart.
+        super::app::log("input: Windows had input that Windolive's own watch did not see");
         USER_INPUT.fetch_add(1, Ordering::SeqCst);
         MISSED.store(true, Ordering::SeqCst);
         // Nothing unseen is reported twice.

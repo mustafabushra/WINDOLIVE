@@ -14,6 +14,7 @@ import pytest
 from brain_host import as_brain_host
 from test_instant import NoNetwork, ack, client, send, until
 
+from windolive.server.session import HEADER
 from windolive.fast import teach
 
 PROFILES = "choose_profile: Google Chrome: Work | mustafa | Kids"
@@ -27,12 +28,24 @@ class PC:
         self.ws, self.s, self.errors = ws, s, dict(errors or {})
         self.lines, self.said, self.problems, self.confirms = [], [], [], []
         self.approve = True
+        self.observed = {}  # line -> what the client saw after it ran (observed)
+        self.found = {}  # `window latest_file` line -> (name, its time)
+        self.recording = None  # the client's screen recording; None: a client that does not tell
+        self.writing = None  # a writing program is in front; None: a client that does not tell
         self.screen, self.frame, self.table, self.asked_ax = None, None, 0, []  # the app in front's controls
+        self.open = None  # the open windows, as the client names them; None: a client that does not
+        self.slow, self.waits = False, []  # the app in front does not answer; how long each question may take
 
-    async def ask(self, text, wait=5):
-        """One request, until its task ended: the lines it ran."""
+    def later(self):
+        """A minute passes for the door: the same command is a new wish."""
+        for r in self.s.broker.requests:
+            r.ended_t = r.ended_t and r.ended_t - 60
+
+    async def ask(self, text, wait=5, spoken=False):
+        """One request, until its task ended: the lines it ran. `spoken`: it
+        was heard (the app's own transcript), not typed."""
         start = len(self.lines)
-        await send(self.ws, "input.text.append", text=text)
+        await send(self.ws, "input.text.append", text=text, **({"spoken": True} if spoken else {}))
         async with asyncio.timeout(wait):
             begun = False
             while True:
@@ -42,10 +55,24 @@ class PC:
                     for c in d["cmds"]:
                         self.lines.append(c["line"])
                         error = self.errors.get(c["line"])
-                        await ack(self.ws, c, ok=error is None, error=error)
+                        seen = self.observed.get(c["line"]) if error is None else None
+                        if self.recording is not None and error is None and c["line"].startswith("window record_"):
+                            self.recording = c["line"] == "window record_start"
+                        device = {"recording": self.recording, "writing": self.writing}
+                        device = {k: v for k, v in device.items() if v is not None}
+                        if error is None and c["line"] in self.found:
+                            name, at = self.found[c["line"]]
+                            device["found"] = {"name": name, "at": at}
+                        device = device or None
+                        await ack(self.ws, c, ok=error is None, error=error, observed=seen, device=device)
                 elif kind == "ax.query":
                     self.asked_ax.append(d.get("show"))
-                    if self.screen is not None:
+                    self.waits.append(d["wait_ms"])
+                    if self.open is not None:
+                        await send(self.ws, "ax.result", query_id=d["query_id"], elements=[], open=self.open)
+                    elif self.slow:
+                        await send(self.ws, "ax.result", query_id=d["query_id"], elements=[], unread=True)
+                    elif self.screen is not None:
                         self.table += 1
                         els = [dict(e, n=i) for i, e in enumerate(self.screen, 1)]
                         reply = dict(table=f"t{self.table}", frame=self.frame, elements=els)
@@ -55,6 +82,9 @@ class PC:
                 elif kind == "confirm.request":
                     self.confirms.append(d)
                     await send(self.ws, "confirm.reply", confirm_id=d["confirm_id"], approved=self.approve)
+                    # The client goes on sending the screen, now without the question.
+                    ring = self.s.ring
+                    await self.ws.send(HEADER.pack(1, 0.5, ring.seq + 1) + ring.newest().jpeg)
                 elif kind == "say":
                     self.said.append(d["text"])
                 elif kind == "error":
@@ -70,7 +100,7 @@ class PC:
         return [l for l in self.lines[start:] if not l.startswith(("wait", "done", "say"))]
 
 
-def play(monkeypatch, script, errors=None, planner=None, **cfg):
+def play(monkeypatch, script, errors=None, planner=None, provider_under_test=None, **cfg):
     as_brain_host(monkeypatch, "windows")
     built = []
     if planner is None:
@@ -87,7 +117,7 @@ def play(monkeypatch, script, errors=None, planner=None, **cfg):
                 built.append(messages)
                 yield planner if isinstance(planner, str) else planner[min(len(built), len(planner)) - 1]
 
-        monkeypatch.setattr("windolive.server.session.get_provider", lambda *a, **k: Planner())
+        monkeypatch.setattr("windolive.server.session.get_provider", lambda *a, **k: provider_under_test or Planner())
         monkeypatch.setenv("OPENAI_API_KEY", "test-key")
         cfg.setdefault("decider", "fake")
 
@@ -133,7 +163,7 @@ def test_undo_takes_the_last_command_back_and_is_ctrl_z_otherwise(monkeypatch):
         assert await pc.ask("تراجع") == ["press control+z"]  # nothing of ours is left to take back
         await pc.ask("اكتم الصوت")
         pc.s.fast_done = (pc.s.fast_done[0] - 60, pc.s.fast_done[1])
-        assert await pc.ask("رجع زي ما كان") == ["press mute"]
+        assert await pc.ask("رجع زي ما كان") == ["window unmute"]
         await pc.ask("سكر الوورد")
         assert await pc.ask("undo that") == ['open "Word"']
         await pc.ask("افتح التنزيلات وحطها يمين")

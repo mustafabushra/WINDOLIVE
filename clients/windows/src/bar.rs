@@ -18,6 +18,10 @@ pub enum Phase {
     Acting,
     /// Windolive is talking back.
     Speaking,
+    /// Teach mode: the person shows a job, Windolive only watches.
+    Teaching,
+    /// Teach mode, not watching until the person goes on.
+    Paused,
     Done,
     Problem,
 }
@@ -31,6 +35,8 @@ impl Phase {
             Phase::Thinking => Rgba::rgb(124, 92, 255),
             Phase::Acting => Rgba::rgb(255, 138, 0),
             Phase::Speaking => Rgba::rgb(0, 214, 200),
+            Phase::Teaching => Rgba::rgb(255, 92, 200),
+            Phase::Paused => Rgba::rgb(255, 200, 60),
             Phase::Done => Rgba::rgb(46, 204, 113),
             Phase::Problem => Rgba::rgb(255, 72, 88),
         }
@@ -44,6 +50,8 @@ impl Phase {
             Phase::Thinking => "Thinking",
             Phase::Acting => "Working",
             Phase::Speaking => "Speaking",
+            Phase::Teaching => "Learning",
+            Phase::Paused => "Paused",
             Phase::Done => "Done",
             Phase::Problem => "Heads up",
         }
@@ -53,7 +61,7 @@ impl Phase {
     pub fn active(self) -> bool {
         matches!(
             self,
-            Phase::Listening | Phase::Thinking | Phase::Acting | Phase::Speaking
+            Phase::Listening | Phase::Thinking | Phase::Acting | Phase::Speaking | Phase::Teaching
         )
     }
 }
@@ -135,20 +143,28 @@ impl Button {
     /// The glyph in Segoe MDL2 Assets / Segoe Fluent Icons.
     pub fn glyph(self, s: &State) -> char {
         match self {
-            Button::Mic if s.live && s.muted => '\u{EC54}', // MicOff
-            Button::Mic => '\u{E720}',                      // Microphone
-            Button::Voice if s.silent => '\u{E74F}',        // Mute
-            Button::Voice => '\u{E767}',                    // Volume
-            Button::Missed => '\u{E8E0}',                   // Dislike
-            Button::Stop => '\u{E71A}',                     // Stop
-            Button::Type => '\u{E765}',                     // KeyboardClassic
-            Button::End => '\u{E711}',                      // Cancel
+            Button::Mic if s.teaching && s.paused => '\u{E768}', // Play
+            Button::Mic if s.teaching => '\u{E769}',             // Pause
+            Button::Missed if s.teaching => '\u{E7A7}',          // Undo
+            Button::Mic if s.live && s.muted => '\u{EC54}',      // MicOff
+            Button::Mic => '\u{E720}',                           // Microphone
+            Button::Voice if s.silent => '\u{E74F}',             // Mute
+            Button::Voice => '\u{E767}',                         // Volume
+            Button::Missed => '\u{E8E0}',                        // Dislike
+            Button::Stop => '\u{E71A}',                          // Stop
+            Button::Type => '\u{E765}',                          // KeyboardClassic
+            Button::End => '\u{E711}',                           // Cancel
         }
     }
 
     /// What the button does, said when the pointer is on it.
     pub fn tip(self, s: &State) -> &'static str {
         match self {
+            Button::Mic if s.teaching && s.paused => "Go on watching me",
+            Button::Mic if s.teaching => "Pause: do not watch for now",
+            Button::Missed if s.teaching => "Delete the last step",
+            Button::Stop if s.teaching => "Done: show me what you learned",
+            Button::End if s.teaching => "Stop teaching without saving",
             Button::Mic if s.live && s.muted => "Unmute the microphone",
             Button::Mic if s.live => "Mute the microphone",
             Button::Mic if s.recording => "Send what I said",
@@ -162,6 +178,82 @@ impl Button {
             Button::End if s.busy => "Stop the task and hide the bar",
             Button::End => "Hide the bar",
         }
+    }
+}
+
+/// "queue: 2 open Word" (`runner::progress_lines`): how many requests wait
+/// their turn, and the words of the next one.
+pub fn queue_of(line: &str) -> Option<(u32, &str)> {
+    let rest = line.strip_prefix("queue: ")?;
+    let (count, next) = rest.split_once(' ').unwrap_or((rest, ""));
+    Some((count.parse().ok()?, next.trim()))
+}
+
+/// The bar's small second line while requests wait: the next one, and how
+/// many come after it. Empty when nothing waits.
+pub fn next_line(count: u32, next: &str, arabic: bool) -> String {
+    if count == 0 {
+        return String::new();
+    }
+    let next = next.trim();
+    let more = count - 1;
+    match (arabic, next.is_empty(), more) {
+        (true, true, _) => format!("ينتظر دوره: {count}"),
+        (true, false, 0) => format!("بعدها: {next}"),
+        (true, false, n) => format!("بعدها: {next} (+{n})"),
+        (false, true, _) => format!("Waiting: {count}"),
+        (false, false, 0) => format!("Next: {next}"),
+        (false, false, n) => format!("Next: {next} (+{n})"),
+    }
+}
+
+/// Requests typed while one runs, outside a Live conversation: each is its
+/// own run, so they wait here and start one after another. Stop empties it.
+#[derive(Debug, Default)]
+pub struct Pending(pub std::collections::VecDeque<String>);
+
+/// As many as the brain lets wait in a conversation (queue_session.py).
+pub const MAX_PENDING: usize = 8;
+
+impl Pending {
+    /// Its place in the line. The same words are not added twice; a full
+    /// line refuses one more.
+    pub fn push(&mut self, text: &str) -> Result<usize, &'static str> {
+        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        if text.is_empty() {
+            return Err("empty");
+        }
+        if let Some(at) = self.0.iter().position(|t| *t == text) {
+            return Ok(at + 1);
+        }
+        if self.0.len() >= MAX_PENDING {
+            return Err("full");
+        }
+        self.0.push_back(text);
+        Ok(self.0.len())
+    }
+
+    pub fn pop(&mut self) -> Option<String> {
+        self.0.pop_front()
+    }
+
+    /// Drop them all. How many there were.
+    pub fn clear(&mut self) -> usize {
+        let n = self.0.len();
+        self.0.clear();
+        n
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn line(&self, arabic: bool) -> String {
+        next_line(self.0.len() as u32, self.0.front().map_or("", String::as_str), arabic)
     }
 }
 
@@ -181,16 +273,33 @@ pub struct State {
     pub silent: bool,
     /// Something was asked since the app started.
     pub asked: bool,
+    /// Teach mode: the microphone's button pauses it, "it got me wrong"
+    /// deletes the last step; "done" and "stop without saving" end it.
+    pub teaching: bool,
+    /// Teach mode is paused.
+    pub paused: bool,
+    /// Teach mode saw at least one step.
+    pub steps: bool,
+    /// A typed or spoken request runs outside a conversation: what is typed
+    /// now waits its turn.
+    pub running: bool,
 }
 
 /// Whether `b` does something now (a button that cannot is drawn dim).
 pub fn enabled(b: Button, s: &State) -> bool {
+    if s.teaching {
+        return match b {
+            Button::Mic | Button::Stop | Button::End => true,
+            Button::Missed => s.steps,
+            Button::Voice | Button::Type => false,
+        };
+    }
     match b {
         Button::Mic => s.live || s.recording || !s.busy,
         Button::Voice => true,
         Button::Missed => s.asked,
         Button::Stop => s.busy || s.recording,
-        Button::Type => s.live || !s.busy,
+        Button::Type => s.live || !s.busy || s.running,
         Button::End => true,
     }
 }
@@ -336,6 +445,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_bar_says_what_runs_next() {
+        assert_eq!(queue_of("queue: 2 افتح الوورد"), Some((2, "افتح الوورد")));
+        assert_eq!(queue_of("queue: 0"), Some((0, "")));
+        assert_eq!(queue_of("queue: many"), None);
+        assert_eq!(queue_of("task: queue: 2 x"), None);
+        assert_eq!(next_line(0, "x", true), "");
+        assert_eq!(next_line(1, "افتح الوورد", true), "بعدها: افتح الوورد");
+        assert_eq!(next_line(3, "افتح الوورد", true), "بعدها: افتح الوورد (+2)");
+        assert_eq!(next_line(2, "open Word", false), "Next: open Word (+1)");
+        assert_eq!(next_line(2, "", true), "ينتظر دوره: 2");
+    }
+
+    #[test]
+    fn typed_requests_wait_in_order_and_stop_empties_them() {
+        let mut p = Pending::default();
+        assert_eq!(p.push("افتح  الوورد "), Ok(1));
+        assert_eq!(p.push("افتح الحاسبة"), Ok(2));
+        assert_eq!(p.push("افتح الوورد"), Ok(1)); // said again: not twice
+        assert_eq!(p.len(), 2);
+        assert_eq!(p.line(true), "بعدها: افتح الوورد (+1)");
+        assert_eq!(p.push("  "), Err("empty"));
+        assert_eq!(p.pop().as_deref(), Some("افتح الوورد"));
+        assert_eq!(p.line(true), "بعدها: افتح الحاسبة");
+        for i in 0..MAX_PENDING {
+            let _ = p.push(&format!("طلب {i}"));
+        }
+        assert_eq!(p.len(), MAX_PENDING);
+        assert_eq!(p.push("واحد زيادة"), Err("full"));
+        assert_eq!(p.clear(), MAX_PENDING);
+        assert!(p.is_empty() && p.line(true).is_empty());
+    }
+
+    #[test]
     fn lines_set_the_phase() {
         assert_eq!(phase_of("live: on"), Some(Phase::Listening));
         assert_eq!(phase_of("you: open notepad"), Some(Phase::Thinking));
@@ -373,6 +515,8 @@ mod tests {
             Phase::Thinking,
             Phase::Acting,
             Phase::Speaking,
+            Phase::Teaching,
+            Phase::Paused,
             Phase::Done,
             Phase::Problem,
         ];
@@ -389,6 +533,18 @@ mod tests {
         assert!(enabled(Button::Mic, &idle));
         assert!(!enabled(Button::Stop, &idle));
         assert!(enabled(Button::Type, &idle));
+        let teach = State {
+            teaching: true,
+            asked: true,
+            ..idle
+        };
+        let on: Vec<Button> = BUTTONS.into_iter().filter(|b| enabled(*b, &teach)).collect();
+        assert_eq!(on, [Button::Mic, Button::Stop, Button::End], "it only watches");
+        assert!(enabled(Button::Missed, &State { steps: true, ..teach }));
+        let paused = State { paused: true, ..teach };
+        assert_ne!(Button::Mic.glyph(&teach), Button::Mic.glyph(&paused));
+        assert_ne!(Button::Mic.tip(&teach), Button::Mic.tip(&paused));
+        assert_eq!(Button::Missed.tip(&teach), "Delete the last step");
         let task = State { busy: true, ..idle };
         assert!(!enabled(Button::Mic, &task), "no talking over a running task");
         assert!(enabled(Button::Stop, &task));

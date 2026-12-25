@@ -42,7 +42,26 @@ The only exception is an anonymous version count, off until you say yes
   the request and the steps it ran, as text, in
   `%LOCALAPPDATA%\Windolive\missed.txt` (the last 50). What was typed into
   other apps is replaced by its length, and no picture is kept. It is never
-  sent: the icon's menu copies it for you to share if you want, or deletes it.
+  sent: the "Recent problems" page copies it for you to share if you want, or
+  deletes it.
+- **Record of the last five runs.** So that "Recent problems" can show what
+  went wrong after the app was closed, the requests, the steps and the errors
+  of the last five runs are kept as text in
+  `%LOCALAPPDATA%\Windolive\history.jsonl`, with the version, date and time.
+  What was typed into other apps is never kept, and no picture is. It is never
+  sent, and the page's Clear button deletes it.
+- **My memory.** What you tell it to remember ("when I say X I mean Y", your
+  preferred browser) is kept in `my-memory.json` in the same folder, shown on
+  the "My memory" page, where you can edit and delete each entry. While Memory
+  is on, what Windolive remembers about you (`memory.json`: your people, your
+  style, your preferences) goes to the AI model you picked with your spoken
+  requests, and with requests to write a text (an email, a reply, a report).
+  An email address you keep for a person is not sent with the request: your PC
+  fills it in. It can be seen in the screenshot once the message is open.
+- **Names of open windows.** In full-screen mode with real control, the titles
+  of the windows that are open go to the AI model you picked together with the
+  screenshot, so it can switch to the right one. When Windolive is limited to
+  one app, no other app's name leaves your PC.
 - **Provider policies.** Data you send to a model provider is handled under
   that provider's own privacy policy.
 - **Uninstall.** Remove WINDOLIVE from Settings > Apps > Installed apps. Your

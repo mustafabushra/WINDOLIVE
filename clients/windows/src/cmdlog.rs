@@ -281,6 +281,44 @@ pub fn describe_ar(what: &str) -> String {
     if let Some(ms) = after("wait").and_then(|r| r.strip_suffix("ms")) {
         return format!("انتظار {} ملّي ثانية", ms.trim());
     }
+    for (en, ar) in [
+        ("set volume", "ضبط الصوت"),
+        ("set brightness", "ضبط سطوع الشاشة"),
+        ("move the files to", "نقل الملفات إلى"),
+        ("copy the files to", "نسخ الملفات إلى"),
+        ("save the file as", "حفظ الملف باسم"),
+    ] {
+        if let Some(level) = after(en) {
+            return format!("{ar}: {}", level.trim_matches('"'));
+        }
+    }
+    for (en, ar) in [("move file", "نقل"), ("copy file", "نسخ")] {
+        if let Some((what, to)) = after(en).and_then(|r| r.rsplit_once(" to ")) {
+            return format!("{ar} {what} إلى {}", to.trim_matches('"'));
+        }
+    }
+    if let Some(what) = after("delete").and_then(|r| r.strip_suffix(" to the Recycle Bin")) {
+        return format!("حذف {} إلى سلة المحذوفات", what.trim());
+    }
+    match w {
+        "turn Bluetooth on" => return "تشغيل البلوتوث".into(),
+        "turn Bluetooth off" => return "إيقاف البلوتوث".into(),
+        "start teach mode" => return "بدء وضع التعليم".into(),
+        "open a new message" => return "فتح رسالة جديدة".into(),
+        "open My lessons" => return "فتح دروسي".into(),
+        "open Windolive's settings" => return "فتح إعدادات Windolive".into(),
+        "open My memory" => return "فتح ذاكرتي".into(),
+        "open Latest problems" => return "فتح آخر المشاكل".into(),
+        "show where the files went" => return "عرض مكان الملفات اللي نقلتها".into(),
+        "mute the sound" => return "كتم الصوت".into(),
+        "unmute the sound" => return "إرجاع الصوت".into(),
+        "empty the Recycle Bin" => return "تفريغ سلة المحذوفات".into(),
+        "hide the desktop icons" => return "إخفاء أيقونات سطح المكتب".into(),
+        "show the desktop icons" => return "إظهار أيقونات سطح المكتب".into(),
+        "start recording the screen" => return "بدء تسجيل الشاشة".into(),
+        "stop recording the screen" => return "إيقاف تسجيل الشاشة".into(),
+        _ => {}
+    }
     if let Some((action, name)) = w.split_once(" window")
         && let Some(said) = window_ar(action)
     {
@@ -323,6 +361,23 @@ mod tests {
         assert_eq!(describe_ar("open notepad"), "فتح: notepad");
         assert_eq!(describe_ar("minimize window Downloads"), "تصغير نافذة Downloads");
         assert_eq!(describe_ar("close window"), "إغلاق نافذة");
+        assert_eq!(describe_ar(r#"set volume "50""#), "ضبط الصوت: 50");
+        assert_eq!(describe_ar("mute the sound"), "كتم الصوت");
+        assert_eq!(
+            describe_ar(r#"move the files to "Desktop""#),
+            "نقل الملفات إلى: Desktop"
+        );
+        assert_eq!(describe_ar("hide the desktop icons"), "إخفاء أيقونات سطح المكتب");
+        assert_eq!(describe_ar("show the desktop icons"), "إظهار أيقونات سطح المكتب");
+        assert_eq!(
+            describe_ar(r#"save the file as "Desktop/Trip""#),
+            "حفظ الملف باسم: Desktop/Trip"
+        );
+        assert_eq!(describe_ar("empty the Recycle Bin"), "تفريغ سلة المحذوفات");
+        assert_eq!(
+            describe_ar(r#"delete "Old report" to the Recycle Bin"#),
+            r#"حذف "Old report" إلى سلة المحذوفات"#
+        );
         assert_eq!(describe_ar("scroll down"), "تمرير لتحت");
         assert_eq!(describe_ar("let go of shift"), "إفلات: shift");
         assert_eq!(describe_ar("finish: all set"), "إنهاء: all set");

@@ -93,8 +93,15 @@ def test_a_fast_command_answers_in_the_tool_reply_and_sends_no_note():
             s.start = start
             out = await a.tool_task("delegate", "افتح التنزيلات")
             assert out["ok"] and out["state"] == "done" and "ended (done)" in out["note"]
+            # An answer the user must hear whole (a list, a question) is not cut short.
+            assert "two or three words" not in out["note"]
             await asyncio.sleep(0.1)
             assert sent == [] and not a.tasks
+            # A direct command that ran and was checked: "تم", not a sentence.
+            a.last_delegate = None
+            s.plain_done.add(t.id)
+            out = await a.tool_task("delegate", "افتح التنزيلات")
+            assert out["state"] == "done" and "two or three words" in out["note"]
         finally:
             await s.live_stop()
 

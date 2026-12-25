@@ -43,6 +43,12 @@ BACKS_OUT = re.compile(
     r"取消|关闭|關閉|否|キャンセル|閉じる|いいえ|취소|닫기|아니요|아니오)$",
     re.I,
 )
+# Button names that agree to something the button itself does not name.
+AGREES = re.compile(
+    r"^(ok|okay|yes|confirm|continue|next|done|apply|go|proceed|agree|i agree|"
+    r"نعم|موافق|حسنا|حسنًا|تأكيد|تاكيد|متابعة|استمرار|التالي|تم|تطبيق|أوافق|اوافق)$",
+    re.I,
+)
 MILD = re.compile(r"\b(save|download|install|accept|allow|share|invite|reply|forward|close|quit)\b", re.I)
 IMPERATIVE = re.compile(
     r"\b(open|search|click|go to|find|show|type|scroll|close|play|send|write|move|start|stop|"

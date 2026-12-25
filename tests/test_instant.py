@@ -340,10 +340,14 @@ async def page_moved(ws, s, color):
     await send(ws, "media.frame.meta", seq=seq, display=7)
 
 
-async def ack(ws, c, ok=True, error=None):
+async def ack(ws, c, ok=True, error=None, observed=None, device=None):
     r = dict(cmd_id=c["cmd_id"], at=1, ok=ok)
+    if device is not None:
+        r["device"] = device
     if error:
         r["error"] = error
+    if observed:
+        r["observed"] = observed
     await send(ws, "computer.command.results", results=[r])
 
 

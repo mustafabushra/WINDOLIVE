@@ -31,12 +31,14 @@ use windows::Win32::Graphics::Direct3D11::{
     ID3D11Multithread, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
-use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO};
+use windows::Win32::Graphics::Gdi::{
+    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromWindow,
+};
 use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::System::WinRT::Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess};
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
-use windows::Win32::UI::WindowsAndMessaging::MONITORINFOF_PRIMARY;
+use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, MONITORINFOF_PRIMARY};
 use windows::core::{BOOL, Interface};
 
 use super::jpeg::Jpeg;
@@ -52,14 +54,14 @@ fn err(what: &'static str) -> impl Fn(windows::core::Error) -> String {
     move |e| format!("capture: {what}: {e}")
 }
 
-struct D3d {
+pub(super) struct D3d {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     winrt: IDirect3DDevice,
 }
 
 impl D3d {
-    fn new() -> Result<D3d, String> {
+    pub(super) fn new() -> Result<D3d, String> {
         let mut device: Option<ID3D11Device> = None;
         let mut context: Option<ID3D11DeviceContext> = None;
         // SAFETY: out pointers are valid for the call.
@@ -134,7 +136,7 @@ impl D3d {
 
 /// One open capture: an item (monitor or window), its frame pool and session,
 /// and the last frame (Windows only sends a frame when something changed).
-struct Stream {
+pub(super) struct Stream {
     pool: Direct3D11CaptureFramePool,
     session: GraphicsCaptureSession,
     size: SizeInt32,
@@ -142,7 +144,7 @@ struct Stream {
 }
 
 impl Stream {
-    fn open(d3d: &D3d, item: GraphicsCaptureItem) -> Result<Stream, String> {
+    pub(super) fn open(d3d: &D3d, item: GraphicsCaptureItem) -> Result<Stream, String> {
         let size = item.Size().map_err(err("item size"))?;
         let pool =
             Direct3D11CaptureFramePool::CreateFreeThreaded(&d3d.winrt, FORMAT, 2, size).map_err(err("frame pool"))?;
@@ -159,7 +161,7 @@ impl Stream {
     /// The newest frame: drain what Windows queued, keep the last, read it
     /// back. Waits for the first frame; later, an unchanged screen reuses the
     /// previous one.
-    fn latest(&mut self, d3d: &D3d) -> Result<&Bgra, String> {
+    pub(super) fn latest(&mut self, d3d: &D3d) -> Result<&Bgra, String> {
         let deadline = Instant::now()
             + if self.last.is_none() {
                 FIRST_FRAME_WAIT
@@ -234,6 +236,16 @@ unsafe extern "system" fn collect_monitor(m: HMONITOR, _: HDC, _: *mut RECT, lpa
         out.push((m, info.dwFlags & MONITORINFOF_PRIMARY != 0, info.rcMonitor));
     }
     BOOL(1)
+}
+
+/// The whole screen the person looks at: the one with the window in front.
+pub(super) fn screen_in_front(d3d: &D3d) -> Result<Stream, String> {
+    // SAFETY: plain queries; the nearest monitor is never null.
+    let monitor = unsafe { MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTOPRIMARY) };
+    // SAFETY: a monitor handle from Windows, a moment old.
+    let item: GraphicsCaptureItem =
+        unsafe { WinCapture::interop()?.CreateForMonitor(monitor) }.map_err(err("monitor item"))?;
+    Stream::open(d3d, item)
 }
 
 /// Monitors, the primary first: display 1 is the primary monitor.

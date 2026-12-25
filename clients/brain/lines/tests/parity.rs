@@ -302,3 +302,26 @@ fn tables_come_from_the_fixture_python() {
     let f = fixture();
     assert_eq!(f["unidata"], windolive_pycompat::pyclass::UNIDATA);
 }
+
+/// commands.py `open_limit`: a link may be longer than a name (0.9.11: an
+/// Arabic search of seven words was over 200 characters and was refused).
+#[test]
+fn a_link_may_be_longer_than_a_name() {
+    use windolive_lines::commands::{Parsed, parse_line};
+    let open = |text: &str| parse_line(&format!("open \"{text}\""), None, None, 0, None, true);
+    let link = format!("https://www.google.com/search?q={}", "%D8%AA".repeat(100));
+    assert!(matches!(open(&link), Some(Parsed::Command(_))));
+    let reason = |p| match p {
+        Some(Parsed::Rejected(r)) => r.reason,
+        _ => panic!("not refused"),
+    };
+    let long = format!("https://example.com/{}", "a".repeat(2000));
+    assert_eq!(
+        reason(open(&long)),
+        "open needs an app, folder or link (1-2000 printable chars)"
+    );
+    assert_eq!(
+        reason(open(&"a".repeat(201))),
+        "open needs an app, folder or link (1-200 printable chars)"
+    );
+}

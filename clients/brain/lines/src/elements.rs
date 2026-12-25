@@ -19,7 +19,7 @@ use windolive_pycompat::text::{is_format_char, is_printable, is_printable_char, 
 use crate::commands::{element_name, quote};
 
 /// What the prompt may carry; the client sends at most this many.
-pub const MAX_ELEMENTS: usize = 150;
+pub const MAX_ELEMENTS: usize = 250;
 /// A longer table is refused outright.
 pub const MAX_WIRE_ELEMENTS: usize = 300;
 pub const MAX_TEXT: usize = 200;

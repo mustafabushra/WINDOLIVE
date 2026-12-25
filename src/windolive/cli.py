@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import argparse
 import asyncio
 import errno
@@ -1605,10 +1606,19 @@ def build_parser() -> argparse.ArgumentParser:
     mr.add_argument("text")
     ml = msub.add_parser("learn", help="save a way of doing a job; the steps come as a JSON list on stdin")
     ml.add_argument("name")
+    ml.add_argument("--shown", action="store_true", help="the user did it themselves: done again when asked by name")
     mf = msub.add_parser("forget", help="forget facts and ways containing this text")
     mf.add_argument("text")
     msub.add_parser("path", help="print the memory file's path (open it to read or edit)")
     mem.set_defaults(func=cmd_memory)
+    les = sub.add_parser("lessons", help="change one lesson you taught (JSON on stdin; the Windows app's My lessons)")
+    les.add_argument("--config", help="TOML config path")
+    les.add_argument("lessons_cmd", choices=("edit", "delete"))
+    les.set_defaults(func=cmd_lessons)
+    mine = sub.add_parser("mine", help="change My memory (JSON on stdin; the Windows app's My memory page)")
+    mine.add_argument("--config", help="TOML config path")
+    mine.add_argument("mine_cmd", choices=("add", "edit", "delete"))
+    mine.set_defaults(func=cmd_mine)
 
     fp = sub.add_parser("fast", help="fast commands: check a phrase, list or forget the phrases Windolive learned")
     fp.add_argument("--config", help="TOML config path")
@@ -1663,9 +1673,20 @@ def cmd_fast(args) -> int:
     return 0
 
 
+def _speak_utf8() -> None:
+    """The Windows app writes and reads UTF-8 through pipes, and Python on
+    Windows uses the PC's old code page there: an Arabic lesson was refused
+    or kept as other letters. A console keeps its own encoding."""
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        with contextlib.suppress(AttributeError, ValueError, OSError):
+            if not stream.isatty():
+                stream.reconfigure(encoding="utf-8")
+
+
 def cmd_memory(args) -> int:
     from .live.memory import Memory, MemoryError_
 
+    _speak_utf8()
     store = Memory.in_data_dir(_config_from_args(args).data_dir)
     try:
         match args.memory_cmd or "list":
@@ -1675,7 +1696,7 @@ def cmd_memory(args) -> int:
                 steps = json.loads(sys.stdin.read() or "[]")
                 if not isinstance(steps, list):
                     raise MemoryError_("steps must be a JSON list of command lines")
-                print(f"{store.learn(args.name, steps)}: {args.name} ({min(len(steps), 12)} steps)")
+                print(f"{store.learn(args.name, steps, shown=args.shown)}: {args.name} ({min(len(steps), 12)} steps)")
             case "forget":
                 print(f"forgot {store.forget(args.text)}")
             case "path":
@@ -1692,6 +1713,79 @@ def cmd_memory(args) -> int:
     except (MemoryError_, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
+    return 0
+
+
+def cmd_lessons(args) -> int:
+    """What "دروسي" does in the Windows app: `edit` and `delete` one lesson,
+    named exactly, as JSON on stdin. A refusal is one line on stderr."""
+    from . import fast
+    from .live.memory import Memory, MemoryError_
+
+    _speak_utf8()
+    data_dir = _config_from_args(args).data_dir
+    try:
+        ask = json.loads(sys.stdin.read() or "{}")
+        if not isinstance(ask, dict) or ask.get("kind") not in ("shown", "said"):
+            raise ValueError("bad: a lesson is shown or said")
+        old = str(ask.get("old", ""))
+        if ask["kind"] == "shown":
+            store = Memory.in_data_dir(data_dir)
+            if args.lessons_cmd == "delete":
+                store.delete_shown(old)
+            else:
+                steps = ask.get("steps")
+                if not isinstance(steps, list):
+                    raise ValueError("bad: steps must be a list of command lines")
+                store.edit_shown(old, str(ask.get("name", "")), steps)
+        else:
+            phrases = fast.Phrases.in_data_dir(data_dir)
+            if args.lessons_cmd == "delete":
+                why = "" if phrases.unteach(old) else "gone: no lesson has this name"
+            else:
+                why = phrases.reteach(old, str(ask.get("name", "")), str(ask.get("means", "")))
+            if why:
+                raise ValueError(why)
+    except (MemoryError_, ValueError, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    print("ok")
+    return 0
+
+
+def cmd_mine(args) -> int:
+    """What «ذاكرتي» does in the Windows app: `add`, `edit` and `delete` one
+    entry, as JSON on stdin: {"entry": {...}, "old": {...}}. An entry is a
+    preferred program or a word's meaning (fast/mine.py), or a note for the
+    model (live/memory.py). A refusal is one line on stderr."""
+    from .fast import mine as mine_
+    from .live.memory import Memory, MemoryError_
+
+    _speak_utf8()
+    data_dir = _config_from_args(args).data_dir
+    try:
+        ask = json.loads(sys.stdin.read() or "{}")
+        entry, old = (ask.get(k) if isinstance(ask, dict) else None for k in ("entry", "old"))
+        entry, old = (x if isinstance(x, dict) else {} for x in (entry, old))
+        cmd = args.mine_cmd
+        if (entry if cmd == "add" else old).get("kind") == "note":
+            notes = Memory.in_data_dir(data_dir)
+            new = " ".join(str(entry.get("text", "")).split())
+            if cmd != "delete" and not new:
+                raise ValueError(mine_.BAD)
+            if cmd != "add" and not notes.forget_fact(str(old.get("text", ""))):
+                raise ValueError(mine_.GONE)
+            if cmd != "delete" and notes.remember(new) != "remembered":
+                raise ValueError(mine_.TAKEN)
+        else:
+            store = mine_.Mine.in_data_dir(data_dir)
+            why = store.add(entry) if cmd == "add" else store.edit(old, entry) if cmd == "edit" else store.delete(old)
+            if why:
+                raise ValueError(why)
+    except (MemoryError_, ValueError, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    print("ok")
     return 0
 
 

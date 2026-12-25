@@ -10,6 +10,7 @@ runs the same list on the Rust engine.
 import json
 import os
 import queue
+import re
 import subprocess
 import sys
 import threading
@@ -58,7 +59,11 @@ def _grows(check, small: str, big: str):
     """The two timings when the bigger text grows faster than linear on every try."""
     last = None
     for runs in TRIES:
-        s, b = _ms(check, small, runs), _ms(check, big, runs)
+        # In turns: a runner that slows down half way slows both texts, not only
+        # the one timed last (1.47 -> 4.90 ms for a linear pattern in CI).
+        s = b = float("inf")
+        for _ in range(runs):
+            s, b = min(s, _ms(check, small, 1)), min(b, _ms(check, big, 1))
         if not (b > FLOOR_MS and b > MAX_RATIO * max(s, FLOOR_MS / 2)):
             return None
         last = (s, b)
@@ -81,6 +86,15 @@ def _whole(prefix: str, unit: str, length: int) -> str:
 STARTUP_S = 120.0
 CASE_S = 10.0
 STALL_S = 120.0
+
+
+def test_growth_is_still_told_apart_from_linear():
+    """The measure itself: a quadratic search is caught, a linear one is not."""
+    quadratic, linear = re.compile(r"a+b").search, re.compile(r"[^b]*b").match
+    small, big = "a" * 2000, "a" * 4000
+    assert _grows(quadratic, small, big)
+    assert _ms(linear, big * 1000) > FLOOR_MS  # long enough to be judged
+    assert _grows(linear, small * 1000, big * 1000) is None
 
 
 def _sweep(say) -> None:

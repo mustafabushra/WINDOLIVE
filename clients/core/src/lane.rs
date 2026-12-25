@@ -7,6 +7,10 @@
 //! as a question was on screen. Here the voice goes from the socket straight
 //! to the speaker, and the microphone straight to the socket, whatever the
 //! session is doing; everything else is handed to the session in order.
+//!
+//! The microphone opens when the person starts the conversation, while the
+//! brain and the live model are still being connected ([`Voice`]). What is
+//! said meanwhile stays here, in memory, and goes out first once Live is on.
 
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
 use std::sync::{Arc, Mutex};
@@ -38,6 +42,8 @@ pub type OpenAudio = Box<dyn FnOnce() -> Result<Box<dyn LiveAudio>, String> + Se
 
 /// The longest the socket is waited on before the microphone gets a turn.
 const TICK: Duration = Duration::from_millis(10);
+/// What is kept of the speech before Live is on: the last 30 s (PCM16 24 kHz mono).
+const EARLY_BYTES: usize = 30 * 24_000 * 2;
 /// How long the end of a lane waits for its thread.
 const END_WAIT: Duration = Duration::from_secs(2);
 
@@ -70,13 +76,30 @@ impl Hush {
     }
 }
 
-impl Lane {
-    /// Take over `t`. `started`: the session's clock, for the time stamps.
-    /// An `open` that fails is this function's error, and `t` is closed.
-    pub fn start<T: Transport + Send + 'static>(t: T, started: Instant, open: OpenAudio) -> Result<Lane, String> {
+/// The socket, and the session's clock for the time stamps.
+type Link = (Box<dyn Transport + Send>, Instant);
+
+/// A voice lane that has no socket yet: the devices open and the microphone
+/// is heard while the rest connects. Dropped before [`Voice::join`], or no
+/// longer wanted: the devices close and what was heard is gone.
+pub struct Voice {
+    /// Before `lane`, so it drops first: that ends the wait of the thread,
+    /// whose end the drop of `lane` waits for.
+    link: Sender<Link>,
+    lane: Lane,
+    opened: Receiver<Result<(), String>>,
+    ready: Option<Result<(), String>>,
+}
+
+impl Voice {
+    /// Open the devices on the lane's own thread; returns at once. `wanted`:
+    /// false once the person ended the conversation, asked until the socket
+    /// is there (from then on the session ends the lane).
+    pub fn open(open: OpenAudio, wanted: Box<dyn Fn() -> bool + Send>) -> Result<Voice, String> {
         let (out, from_session) = channel();
         let (to_session, inbox) = channel();
         let (opened, open_result) = channel();
+        let (link, socket) = channel();
         let (end, ended) = channel();
         let reason = Arc::new(Mutex::new(None));
         let why = reason.clone();
@@ -84,9 +107,12 @@ impl Lane {
             .name("windolive-voice".into())
             .spawn(move || {
                 match open() {
-                    Ok(audio) => {
+                    Ok(mut audio) => {
                         let _ = opened.send(Ok(()));
-                        run(t, audio, started, &from_session, &to_session, &why);
+                        let mut early = Early::default();
+                        if let Some((t, started)) = wait_for_link(&mut *audio, &mut early, &socket, &*wanted) {
+                            run(t, audio, early, started, &from_session, &to_session, &why);
+                        }
                     }
                     Err(e) => {
                         let _ = opened.send(Err(e));
@@ -95,31 +121,88 @@ impl Lane {
                 let _ = end.send(());
             })
             .map_err(|e| format!("voice: {e}"))?;
-        open_result
-            .recv()
-            .map_err(|_| "voice: its thread ended at once".to_string())??;
-        Ok(Lane {
-            out,
-            inbox,
-            reason,
-            ended,
+        Ok(Voice {
+            lane: Lane {
+                out,
+                inbox,
+                reason,
+                ended,
+            },
+            link,
+            opened: open_result,
+            ready: None,
         })
     }
 
+    /// Waits until the devices are open; the error of an `open` that failed.
+    pub fn ready(&mut self) -> Result<(), String> {
+        let opened = &self.opened;
+        self.ready
+            .get_or_insert_with(|| {
+                opened
+                    .recv()
+                    .unwrap_or_else(|_| Err("voice: its thread ended at once".into()))
+            })
+            .clone()
+    }
+
+    /// Take over `t`. `started`: the session's clock, for the time stamps.
+    /// An `open` that failed is this function's error, and `t` is closed.
+    pub fn join(mut self, t: Box<dyn Transport + Send>, started: Instant) -> Result<Lane, String> {
+        self.ready()?;
+        // Not wanted any more: `t` closes here, and the lane reads as closed.
+        let _ = self.link.send((t, started));
+        Ok(self.lane)
+    }
+}
+
+/// What was heard before Live is on.
+#[derive(Default)]
+struct Early(Vec<u8>);
+
+impl Early {
+    fn keep(&mut self, pcm: &[u8]) {
+        self.0.extend_from_slice(&pcm[..pcm.len() & !1]);
+        let over = self.0.len().saturating_sub(EARLY_BYTES);
+        self.0.drain(..over);
+    }
+}
+
+/// Listens until the socket is there. `None`: it will not come.
+fn wait_for_link(
+    audio: &mut dyn LiveAudio,
+    early: &mut Early,
+    socket: &Receiver<Link>,
+    wanted: &dyn Fn() -> bool,
+) -> Option<Link> {
+    while wanted() {
+        early.keep(&audio.mic());
+        match socket.recv_timeout(TICK) {
+            Ok(link) => return Some(link),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return None,
+        }
+    }
+    None
+}
+
+impl Lane {
     pub fn hush(&self) -> Hush {
         Hush(self.out.clone())
     }
 }
 
-fn run<T: Transport>(
-    mut t: T,
+fn run(
+    mut t: Box<dyn Transport + Send>,
     mut audio: Box<dyn LiveAudio>,
+    early: Early,
     started: Instant,
     from_session: &Receiver<Out>,
     to_session: &Sender<Result<Incoming, String>>,
     reason: &Mutex<Option<String>>,
 ) {
     let mut on = false; // Live is on: only then does the microphone go out
+    let mut early = Some(early); // until Live is on for the first time
     let mut hushed = false;
     let mut seq = 0u32;
     let mut asking = false;
@@ -131,6 +214,7 @@ fn run<T: Transport>(
                 Ok(Out::Binary(b)) => t.send_binary(b),
                 Ok(Out::Hush) => {
                     hushed = true;
+                    early = None;
                     audio.flush();
                     Ok(())
                 }
@@ -145,8 +229,17 @@ fn run<T: Transport>(
                 return;
             }
         }
-        // Heard before Live is on, or after it ended: dropped, never sent.
-        let pcm = audio.mic();
+        // Heard before Live is on: kept, and sent first once it is. Heard
+        // after it ended: dropped, never sent.
+        let mut pcm = audio.mic();
+        if let Some(mut before) = early.take() {
+            before.keep(&pcm);
+            if on {
+                pcm = before.0;
+            } else {
+                early = Some(before);
+            }
+        }
         if on && !hushed {
             for chunk in pcm[..pcm.len() & !1].chunks(AUDIO_CHUNK_BYTES) {
                 seq = seq.wrapping_add(1);
@@ -291,8 +384,114 @@ mod tests {
         let (client, brain) = mem_pair();
         let heard: Arc<Mutex<Heard>> = Arc::default();
         let h = heard.clone();
-        let lane = Lane::start(client, Instant::now(), Box::new(move || Ok(Box::new(Fake(h)) as _))).unwrap();
-        (lane, brain, heard)
+        let voice = Voice::open(Box::new(move || Ok(Box::new(Fake(h)) as _)), Box::new(|| true)).unwrap();
+        (voice.join(Box::new(client), Instant::now()).unwrap(), brain, heard)
+    }
+
+    /// The person speaks, and it is read off the microphone.
+    fn speak(heard: &Mutex<Heard>, pcm: Vec<u8>) {
+        heard.lock().unwrap().mic.push(pcm);
+        until("heard", || heard.lock().unwrap().mic.is_empty());
+    }
+
+    fn sent(brain: &mut MemTransport, bytes: usize) -> Vec<u8> {
+        let mut got = Vec::new();
+        let end = Instant::now() + Duration::from_secs(3);
+        while got.len() < bytes && Instant::now() < end {
+            if let Some(Incoming::Binary(b)) = brain.recv(Duration::from_millis(50)).unwrap() {
+                let (kind, _, _, pcm) = media::decode(&b).unwrap();
+                assert_eq!(kind, MediaKind::AudioIn);
+                assert!(pcm.len() <= AUDIO_CHUNK_BYTES);
+                got.extend_from_slice(pcm);
+            }
+        }
+        got
+    }
+
+    fn live(on: bool) -> String {
+        event("live.state", json!({"on": on, "provider": "fake"}))
+    }
+
+    #[test]
+    fn what_is_said_while_it_connects_goes_out_first_once_live_is_on() {
+        let (client, mut brain) = mem_pair();
+        let heard: Arc<Mutex<Heard>> = Arc::default();
+        let h = heard.clone();
+        let mut voice = Voice::open(Box::new(move || Ok(Box::new(Fake(h)) as _)), Box::new(|| true)).unwrap();
+        voice.ready().unwrap();
+        speak(&heard, vec![1; 6000]); // no socket yet
+        speak(&heard, vec![2; 2]);
+        let _lane = voice.join(Box::new(client), Instant::now()).unwrap();
+        speak(&heard, vec![3; 2]); // connected, the live model not yet
+        assert_eq!(
+            brain.recv(Duration::from_millis(50)).unwrap(),
+            None,
+            "nothing before Live is on"
+        );
+        brain.send_text(live(true)).unwrap();
+        let mut want = vec![1; 6000];
+        want.extend([2, 2, 3, 3]);
+        assert_eq!(sent(&mut brain, want.len()), want);
+        speak(&heard, vec![4; 2]);
+        assert_eq!(sent(&mut brain, 2), [4, 4], "and then as it is said");
+        // Live ended: what is heard now is never sent, not even when it is on again.
+        brain.send_text(live(false)).unwrap();
+        until("off", || heard.lock().unwrap().flushes == 1);
+        speak(&heard, vec![5; 2]);
+        std::thread::sleep(Duration::from_millis(30));
+        brain.send_text(live(true)).unwrap();
+        std::thread::sleep(Duration::from_millis(30));
+        speak(&heard, vec![6; 2]);
+        assert_eq!(sent(&mut brain, 2), [6, 6]);
+    }
+
+    #[test]
+    fn only_the_last_half_minute_is_kept() {
+        let mut early = Early::default();
+        early.keep(&vec![1; EARLY_BYTES]);
+        early.keep(&[2, 2, 2, 2, 9]); // half a sample is no sound
+        assert_eq!(early.0.len(), EARLY_BYTES);
+        assert_eq!(early.0[EARLY_BYTES - 5..], [1, 2, 2, 2, 2]);
+    }
+
+    #[test]
+    fn a_conversation_that_never_connects_closes_the_microphone_and_sends_nothing() {
+        // The brain could not be reached: the voice is dropped.
+        let heard: Arc<Mutex<Heard>> = Arc::default();
+        let h = heard.clone();
+        let voice = Voice::open(Box::new(move || Ok(Box::new(Fake(h)) as _)), Box::new(|| true)).unwrap();
+        drop(voice);
+        assert!(heard.lock().unwrap().dropped);
+        // The person ended it while it was still connecting: at once.
+        let (client, mut brain) = mem_pair();
+        let heard: Arc<Mutex<Heard>> = Arc::default();
+        let (h, wanted) = (heard.clone(), Arc::new(Mutex::new(true)));
+        let w = wanted.clone();
+        let mut voice = Voice::open(
+            Box::new(move || Ok(Box::new(Fake(h)) as _)),
+            Box::new(move || *w.lock().unwrap()),
+        )
+        .unwrap();
+        voice.ready().unwrap();
+        speak(&heard, vec![1; 4]);
+        *wanted.lock().unwrap() = false;
+        until("closed", || heard.lock().unwrap().dropped);
+        let mut lane = voice.join(Box::new(client), Instant::now()).unwrap();
+        assert_eq!(lane.recv(Duration::from_secs(1)).unwrap(), Some(Incoming::Closed));
+        assert!(!matches!(
+            brain.recv(Duration::from_millis(20)),
+            Ok(Some(Incoming::Binary(_)))
+        ));
+    }
+
+    #[test]
+    fn a_stop_before_live_is_on_forgets_what_was_said() {
+        let (lane, mut brain, heard) = lane();
+        speak(&heard, vec![1; 4]);
+        lane.hush().now();
+        until("hushed", || heard.lock().unwrap().flushes == 1);
+        brain.send_text(live(true)).unwrap();
+        assert_eq!(brain.recv(Duration::from_millis(80)).unwrap(), None);
     }
 
     fn until(what: &str, f: impl Fn() -> bool) {
@@ -413,7 +612,8 @@ mod tests {
         drop(brain);
         assert_eq!(lane.recv(Duration::from_secs(1)).unwrap(), Some(Incoming::Closed));
         let (client, _brain) = mem_pair();
-        let e = Lane::start(client, Instant::now(), Box::new(|| Err("No microphone".into()))).err();
+        let voice = Voice::open(Box::new(|| Err("No microphone".into())), Box::new(|| true)).unwrap();
+        let e = voice.join(Box::new(client), Instant::now()).err();
         assert_eq!(e.as_deref(), Some("No microphone"));
     }
 }

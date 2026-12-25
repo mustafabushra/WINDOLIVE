@@ -646,7 +646,7 @@ def test_live_voice_reaches_the_client_only_when_it_asked_for_it(data, voiced):
         await s.receive(json.dumps({"type": "live.start", "data": data}))
         try:
             await s.live.backend.q.put(LiveEvent("audio_out", audio=b"\x01\x02" * 8))
-            await s.live.backend.q.put(LiveEvent("transcript_out", text="Done."))
+            await s.live.backend.q.put(LiveEvent("transcript_out", text="Hello."))
             for _ in range(100):
                 if any(isinstance(m, str) and json.loads(m)["type"] == "live.transcript" for m in s.ws.sent):
                     break

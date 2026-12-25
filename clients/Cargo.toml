@@ -6,10 +6,10 @@
 # fixed with its checksum in Cargo.lock. Build with `--locked`.
 [workspace]
 resolver = "3"
-members = ["protocol", "core", "windows", "brain/pycompat", "brain/gate", "brain/lines"]
+members = ["protocol", "core", "windows", "bridge", "brain/pycompat", "brain/gate", "brain/lines"]
 
 [workspace.package]
-version = "0.9.8"
+version = "0.9.20"
 edition = "2024"
 rust-version = "1.85"
 license = "MIT"

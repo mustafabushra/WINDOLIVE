@@ -18,10 +18,102 @@ shows how long the model took to write the command itself.
 
 from __future__ import annotations
 
+import re
 import time
 from dataclasses import asdict, dataclass, field
+from datetime import datetime
 
 CLOCKS = ("observation", "transport", "inference", "dispatch", "app_response", "feedback")
+
+
+def local_now() -> str:
+    """The day and time on this computer, for a model that is asked about
+    "today" or "in an hour" (0.9.17: the voice gave the hour of another time
+    zone). English names whatever the PC's language."""
+    now = datetime.now()
+    return f"{_DAYS[now.weekday()]} {now:%Y-%m-%d %H:%M}"
+
+
+def utc_offset() -> str:
+    """This computer's distance from UTC: "UTC+03:00"."""
+    offset = datetime.now().astimezone().strftime("%z")
+    return f"UTC{offset[:3]}:{offset[3:5]}"
+
+
+_DAYS_AR = ("الاثنين", "الثلاثاء", "الأربعاء", "الخميس", "الجمعة", "السبت", "الأحد")
+_MONTHS_AR = (
+    "يناير", "فبراير", "مارس", "أبريل", "مايو", "يونيو", "يوليو", "أغسطس", "سبتمبر", "أكتوبر", "نوفمبر", "ديسمبر",
+)  # fmt: skip
+_DAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
+_MONTHS = (
+    "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November",
+    "December",
+)  # fmt: skip
+
+
+def _hour(hour: int, minute: int, ar: bool) -> str:
+    """13, 2 -> "1:02 ظهراً": as people say it, never a 24 hour clock that a
+    voice model has to turn round by itself (0.9.18: 13:02 was read as 3)."""
+    if ar:
+        part = "صباحاً" if hour < 12 else "ظهراً" if hour < 15 else "عصراً" if hour < 18 else "مساءً"
+    else:
+        part = "AM" if hour < 12 else "PM"
+    return f"{hour % 12 or 12}:{minute:02d} {part}"
+
+
+def _date(day: datetime, ar: bool, year: bool, weekday: bool = True) -> str:
+    days, months = (_DAYS_AR, _MONTHS_AR) if ar else (_DAYS, _MONTHS)
+    said = f"{day.day} {months[day.month - 1]}" + (f" {day.year}" if year else "")
+    return f"{days[day.weekday()]} {said}" if weekday else said
+
+
+def spoken_time(when: datetime, ar: bool, now: datetime | None = None) -> str:
+    """A time as a person says it: 13:02:56 is "1:02 ظهراً"; with its day
+    when that is not today, and its year when that is not this one."""
+    now = now or datetime.now()
+    clock = _hour(when.hour, when.minute, ar)
+    days = (now.date() - when.date()).days
+    if days == 0:
+        return clock
+    if days == 1:
+        return f"{'أمس' if ar else 'yesterday'} {clock}"
+    day = _date(when, ar, year=when.year != now.year, weekday=0 < days < 7)
+    return f"{day}، {clock}" if ar else f"{day}, {clock}"
+
+
+def spoken_now(ar: bool, about: str = "time") -> str:
+    """The answer to "what time is it?" ("time"), "what is the date?"
+    ("date") or "both", from this computer's clock."""
+    now = datetime.now()
+    out = []
+    if about != "date":
+        out.append(f"الساعة {_hour(now.hour, now.minute, ar)}." if ar else f"It is {_hour(now.hour, now.minute, ar)}.")
+    if about != "time":
+        out.append(f"اليوم {_date(now, ar, True)}." if ar else f"Today is {_date(now, ar, True)}.")
+    return " ".join(out)
+
+
+_WRITTEN = re.compile(
+    r"(?<![\w:.])(?P<h>[01]?\d|2[0-3]):(?P<m>[0-5]\d)(?P<s>:[0-5]\d(?:\.\d+)?)?(?![\d:])"
+    r"(?P<part>\s*(?:[ap]\.?m\b\.?|صباحا|مساء|ظهرا|عصرا|[صم](?!\w)))?",
+    re.IGNORECASE,
+)
+
+
+def spoken_times(text: str, ar: bool) -> str:
+    """`text` with its written times as they are said: "13:02:56" is
+    "1:02 ظهراً". A time that may be of a 12 hour clock ("10:30") keeps its
+    hour, since nobody said which half of the day it is in."""
+
+    def said(m: re.Match) -> str:
+        hour, minute = int(m["h"]), int(m["m"])
+        if m["part"]:
+            return f"{m['h']}:{m['m']}{m['part']}"
+        if hour >= 13 or (m["s"] and m["h"].startswith("0")) or m["h"] == "00":
+            return _hour(hour, minute, ar)
+        return f"{m['h']}:{m['m']}"
+
+    return _WRITTEN.sub(said, text)
 
 
 class SessionClock:

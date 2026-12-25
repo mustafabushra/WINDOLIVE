@@ -121,3 +121,63 @@ def chosen(text: str) -> int | None:
     while w and w[-1] in _PICK_FILLER:
         w = w[:-1]
     return _number(w) if 1 <= len(w) <= 4 else None
+
+
+_HUNDREDS = {
+    "ميتين": 200, "مئتين": 200, "ميتان": 200, "مايتين": 200, "ثلاثميه": 300, "تلتميه": 300, "ثلثميه": 300,
+    "ثلاثمايه": 300, "اربعميه": 400, "ربعميه": 400, "اربعمايه": 400, "خمسميه": 500, "خمسمايه": 500, "ستميه": 600,
+    "ستمايه": 600, "سبعميه": 700, "سبعمايه": 700, "ثمانميه": 800, "ثمنميه": 800, "ثمانمايه": 800, "تسعميه": 900,
+    "تسعمايه": 900,
+}  # fmt: skip
+_SCALES = {
+    "الف": 1000, "الاف": 1000, "thousand": 1000, "k": 1000,
+    "مليون": 10**6, "ملايين": 10**6, "million": 10**6,
+}  # fmt: skip
+_TWO = {"الفين": 2000, "مليونين": 2 * 10**6}
+# "يومين", "ساعتين": the number two is inside the word.
+_PAIRS = _f("يومين ساعتين اسبوعين شهرين سنتين دقيقتين مرتين شخصين نسختين ريالين الاثنين اثنينا both couple twice")
+
+
+def said(tokens: list[str]) -> set[int]:
+    """Every whole number written in words among folded `tokens`:
+    "ألف وخمسمية" is 1500, "خمسة وعشرين" is 25. The parts of a longer number
+    are in the set as well: it is for asking whether a number was said."""
+
+    def value(run: list[str]) -> int | None:
+        if len(run) == 1 and run[0] in _HUNDREDS:
+            return _HUNDREDS[run[0]]
+        if len(run) > 1 and run[0] in _HUNDREDS and (rest := _number([run[1].removeprefix("و"), *run[2:]])):
+            return _HUNDREDS[run[0]] + rest if rest < 100 else None
+        return None if any(t.isdigit() for t in run) and len(run) > 1 else _number(run)
+
+    out: set[int] = set()
+    total, i = 0, 0  # `total`: thousands so far, for what is added to them
+    while i < len(tokens):
+        t = tokens[i]
+        bare = t[1:] if len(t) > 3 and t.startswith("و") and t not in _VALUES else t
+        if bare in _PAIRS:
+            out.add(2)
+        got = next(((n, v) for n in (4, 3, 2, 1) if (v := value([bare, *tokens[i + 1 : i + n]])) is not None), None)
+        if bare in _TWO or bare in _SCALES:
+            total += _TWO.get(bare) or _SCALES[bare]
+            i += 1
+        elif got is not None:
+            n, v = got
+            i += n
+            if i < len(tokens) and tokens[i] in _SCALES:
+                total += v * _SCALES[tokens[i]]
+                i += 1
+            elif bare.isdigit():
+                total = 0  # digits speak for themselves (fast/figures.py)
+                continue
+            else:
+                out.add(v)
+                if total:
+                    out.add(total + v)
+                total = 0
+                continue
+        else:
+            total, i = 0, i + 1
+            continue
+        out.add(total)
+    return out

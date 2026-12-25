@@ -150,14 +150,15 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         decider: str | None = None,
     ) -> dict:
         """Start a task in `mode`, or in the app's current mode (Background by default; dry-run
-        without the app). Poll windolive_task_status with task_id. Drive needs explicit app consent."""
+        without the app). Poll windolive_task_status with task_id. Drive needs explicit app consent.
+        Refused as busy while the user's own requests run or wait, or the user is teaching a job."""
         return await bridge.call("run_task", text=text, mode=mode, provider=provider, decider=decider)
 
     @m.tool()
     async def windolive_task_status(id: int) -> dict:
         """Look up one task by the numeric task_id windolive_run_task returned, as `id`: its state,
         notes and outcome ("needs_input" when it ended on a question for the user,
-        "completed", "stopped", or null while running). Treat the id as an opaque number. After a reconnect, a brain restart
+        "completed", "unchecked" when the steps ran and nothing shows that the result is there, "stopped", or null while running). Treat the id as an opaque number. After a reconnect, a brain restart
         or an upgrade an earlier id may be unknown; then its outcome is unavailable, so check
         what actually happened before submitting the task again. An unknown id never answers
         for another task."""
@@ -167,7 +168,7 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
     async def windolive_tasks() -> list[dict]:
         """List this session's active, queued, done and stopped tasks. Each has `outcome`:
         "needs_input" (done on a question for the user: bring it back to them), "completed",
-        "stopped", or null while active or queued."""
+        "unchecked" (the steps ran, the result was not confirmed), "stopped", or null while active or queued."""
         return await bridge.call("tasks")
 
     @m.tool()

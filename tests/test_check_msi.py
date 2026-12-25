@@ -55,6 +55,7 @@ def good() -> dict:
             f("fExe", "cExe", "mnop.exe|windolive-windows.exe"),
             f("fPy", "cPy", "python.exe"),
             f("fApp", "cApp", "qrst.exe|windolive-app.exe"),
+            f("fNotices", "cLic", "uvwx.txt|THIRD-PARTY-NOTICES.txt"),
         ],
         "Shortcut": [
             {
@@ -121,6 +122,7 @@ def test_the_v020_package_fails_on_every_missing_piece():
         # The old Start menu entry, a console window: no longer enough.
         (lambda t: t["Shortcut"][0].update(Target="[INSTALLFOLDER]windolive.cmd"), "no Start menu entry"),
         (lambda t: t["File"].pop(6), "no bin\\windolive-app.exe"),
+        (lambda t: t["File"].pop(7), "no THIRD-PARTY-NOTICES.txt"),
         (lambda t: t["Shortcut"][0].update(Directory_="DesktopFolder"), "no Start menu entry"),
         (lambda t: t["Environment"][0].update(Value="[INSTALLFOLDER]"), "PATH"),
         (lambda t: t["InstallUISequence"].pop(), "ExitDialog"),
@@ -327,6 +329,6 @@ def test_the_build_links_the_c_runtime_in_and_checks_the_client():
     assert "-C target-feature=+crt-static" in flags
     copied = script.index('-Destination (Join-Path $Stage "bin")')
     check = script.index('check_msi.py") imports (Join-Path $Stage "bin\\$Exe")')
-    assert 'foreach ($Exe in @("windolive-windows.exe", "windolive-app.exe"))' in script
+    assert 'foreach ($Exe in @("windolive-windows.exe", "windolive-app.exe", "windolive-page-bridge.exe"))' in script
     assert copied < check < script.index("4/4 MSI")
     assert 'throw "$Exe needs a Visual C++ runtime DLL' in script[check:]

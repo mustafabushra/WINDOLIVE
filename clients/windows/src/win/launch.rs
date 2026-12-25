@@ -9,20 +9,24 @@ use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::ERROR_SUCCESS;
-use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree};
+use windows::Win32::System::Com::{
+    CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
+};
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CLASSES_ROOT, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_ANY, RRF_RT_REG_SZ, RegGetValueW,
 };
 use windows::Win32::UI::Shell::{
-    BHID_EnumItems, FOLDERID_AppsFolder, FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_Music,
-    FOLDERID_Pictures, FOLDERID_Videos, IEnumShellItems, IShellItem, KF_FLAG_DEFAULT, SHGetKnownFolderItem,
+    AO_NONE, ASSOCF_IS_PROTOCOL, ASSOCSTR, ASSOCSTR_APPID, ASSOCSTR_DELEGATEEXECUTE, ASSOCSTR_EXECUTABLE,
+    ApplicationActivationManager, AssocQueryStringW, BHID_EnumItems, FOLDERID_AppsFolder, FOLDERID_Desktop,
+    FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_Music, FOLDERID_Pictures, FOLDERID_Screenshots, FOLDERID_Videos,
+    IApplicationActivationManager, IEnumShellItems, IShellItem, KF_FLAG_DEFAULT, SHGetKnownFolderItem,
     SHGetKnownFolderPath, SIGDN, SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-use windows::core::{HSTRING, PCWSTR, w};
+use windows::core::{HSTRING, PCWSTR, PWSTR, w};
 
 use super::{cue, probe, shell, window};
-use crate::launch::{self, Browser, KnownFolder, Launch, OpenWindow, WindowAction};
+use crate::launch::{self, Browser, KnownFolder, Launch, OpenWindow, Way, WindowAction};
 
 const MAX_SHORTCUTS: usize = 3000;
 const MAX_DEPTH: usize = 6;
@@ -103,7 +107,7 @@ fn store_and_desktop_apps() -> windows::core::Result<Vec<(String, HSTRING)>> {
                 continue;
             };
             if launch::is_app_name(&shown) && !launch::risky(&shown) && launch::is_app_id(&id) {
-                out.push((shown, HSTRING::from(format!(r"shell:AppsFolder\{id}"))));
+                out.push((shown, HSTRING::from(format!("{}{id}", launch::APPS_FOLDER))));
             }
         }
     }
@@ -241,6 +245,45 @@ fn shell_open_now(target: &HSTRING, args: &HSTRING) -> Result<(), String> {
     }
 }
 
+/// Start a Store app by its id, as the Store and the Start menu do: it does
+/// not go through what is registered for files and links.
+fn store_open_now(id: &HSTRING) -> Result<(), String> {
+    // SAFETY: a COM apartment for this thread, then one call on an interface
+    // that lives to the end of the block; the strings live for the call.
+    let r = unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        CoCreateInstance::<_, IApplicationActivationManager>(&ApplicationActivationManager, None, CLSCTX_ALL)
+            .and_then(|m| m.ActivateApplication(id, PCWSTR::null(), AO_NONE))
+    };
+    r.map(|_| ())
+        .map_err(|e| format!("open: Windows could not open it (code {:#010x})", e.code().0))
+}
+
+#[doc(hidden)]
+pub fn store_open(id: &str, app: &str) -> Result<&'static str, String> {
+    let id = HSTRING::from(id);
+    open_by(move || store_open_now(&id), "open-app", app)
+}
+
+/// Open an installed app one way; when Windows refuses, the other ways it
+/// has (`launch::ways`), and nothing else in its place.
+fn open_app(target: &str, first: Way, app: &str) -> Result<&'static str, String> {
+    let mut by = |way: &Way| match way {
+        Way::Listed(s) => shell_open(&HSTRING::from(s), "", "open-app", app),
+        Way::Link(s) => shell_open(&HSTRING::from(s), "", "open-link", ""),
+        Way::Store(id) => store_open(id, app),
+    };
+    let error = match by(&first) {
+        Err(e) if launch::try_another(&e) => e,
+        done => return done,
+    };
+    let installed: Vec<(String, String)> = apps(true).0.into_iter().map(|(n, s)| (n, s.to_string())).collect();
+    let (name, ways) = launch::ways(target, &installed, &answers);
+    launch::open_another(name.as_deref(), &ways, (&first, error), &mut by, &mut |l| {
+        super::app::log(&l)
+    })
+}
+
 /// ShellExecute can take many seconds (a browser starting, a link handed to
 /// a running browser): it runs on a thread of its own, and after
 /// `OPEN_WAIT` the step reports success while the app keeps starting, so
@@ -255,17 +298,88 @@ const LINK_SEEN_WAIT: Duration = Duration::from_millis(1200);
 /// Between two looks.
 const LOOK_EVERY: Duration = Duration::from_millis(15);
 
+/// A program that was started and had shown no window when `open` answered
+/// ("open-starting"): when, what was in front, and the windows there were.
+struct Awaited {
+    since: Instant,
+    front: isize,
+    before: Vec<(isize, String)>,
+}
+
+static AWAITED: Mutex<Option<Awaited>> = Mutex::new(None);
+
+fn awaited() -> MutexGuard<'static, Option<Awaited>> {
+    AWAITED.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// How long after it was started a program's window is still waited for.
+const COMES: Duration = Duration::from_secs(12);
+
+/// The commands that came with the `open` are over: a later request is not
+/// held back for a program that never showed a window (one that lives in
+/// the tray).
+pub fn forget() {
+    *awaited() = None;
+}
+
+/// Before keys or text go out: the window of the program that was started
+/// by an `open` sent together with them is in front, or they do not go out.
+///
+/// 0.9.16 on a laptop: "open Notepad and write ..." started Notepad, which
+/// took longer than `SEEN_WAIT` to show; Ctrl+N and the text went to File
+/// Explorer, which was still in front. A pause of a fixed length between the
+/// lines cannot know how slow a PC is; the window itself can be seen.
+pub fn came() -> Result<(), String> {
+    let Some(a) = awaited().take() else {
+        return Ok(());
+    };
+    let was: Vec<isize> = a.before.iter().map(|(h, _)| *h).collect();
+    loop {
+        let now = window::front();
+        let open: Vec<(isize, bool)> = window::list().iter().map(|(h, w)| (*h, w.minimized)).collect();
+        let retitled = a.before.iter().any(|(h, t)| *h == now && *t != probe::title(now));
+        match launch::came(&was, a.front, now, &open, retitled) {
+            launch::Came::Window(h) => {
+                if now != h && !window::seen(|| window::front() == h, Duration::from_millis(150)) {
+                    let _ = window::switch_to(probe::hwnd(h));
+                }
+                cue::arrived(probe::hwnd(h));
+                return Ok(());
+            }
+            // The person brought another window forward: theirs to say.
+            launch::Came::Other => return Ok(()),
+            launch::Came::NotYet => {}
+        }
+        if a.since.elapsed() > COMES {
+            return Err(
+                "open_not_front: the program that was opened has not shown its window, so nothing was typed".into(),
+            );
+        }
+        std::thread::sleep(LOOK_EVERY);
+    }
+}
+
 /// Open it and see it open: `via` as soon as its window is there and in
 /// front, "open-starting" when Windows took the request but no window came
 /// yet. `app`: its name, to show it on the taskbar meanwhile.
 fn shell_open(target: &HSTRING, args: &str, via: &'static str, app: &str) -> Result<&'static str, String> {
+    let (target, args) = (target.clone(), HSTRING::from(args));
+    open_by(move || shell_open_now(&target, &args), via, app)
+}
+
+/// The same for any call that asks Windows to start something.
+fn open_by(
+    start: impl FnOnce() -> Result<(), String> + Send + 'static,
+    via: &'static str,
+    app: &str,
+) -> Result<&'static str, String> {
+    *awaited() = None;
     let before: Vec<(isize, String)> = window::list().into_iter().map(|(h, w)| (h, w.title)).collect();
     let front = window::front();
     let since = Instant::now();
-    let (target, args) = (target.clone(), HSTRING::from(args));
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let _ = tx.send(shell_open_now(&target, &args));
+        let _ = tx.send(start());
     });
     cue::starting(app);
     // A tab opened in a window that was in front already: its title changes.
@@ -308,6 +422,14 @@ fn shell_open(target: &HSTRING, args: &str, via: &'static str, app: &str) -> Res
             _ => SEEN_WAIT,
         };
         if since.elapsed() >= wait {
+            if via == "open-app" {
+                // Its window is still to come: keys are held back for it.
+                *awaited() = Some(Awaited {
+                    since,
+                    front,
+                    before: before.clone(),
+                });
+            }
             return Ok("open-starting");
         }
         std::thread::sleep(LOOK_EVERY);
@@ -333,8 +455,22 @@ pub fn make_folder(place: &Path, name: &str) -> Result<&'static str, String> {
     Ok("new-folder")
 }
 
-fn known_folder(f: KnownFolder) -> Result<HSTRING, String> {
+pub(super) fn known_folder(f: KnownFolder) -> Result<HSTRING, String> {
     let id = match f {
+        KnownFolder::OneDrive => {
+            // Windows names a folder for it whether anyone signed in or not;
+            // the account itself tells.
+            return ["Personal", "Business1"]
+                .iter()
+                .filter_map(|a| {
+                    let key = format!(r"Software\Microsoft\OneDrive\Accounts\{a}");
+                    reg_text(HKEY_CURRENT_USER, &key, "UserFolder")
+                })
+                .find(|p| Path::new(p).is_dir())
+                .map(HSTRING::from)
+                .ok_or("onedrive_off: no OneDrive account is set up on this computer".into());
+        }
+        KnownFolder::Screenshots => &FOLDERID_Screenshots,
         KnownFolder::Downloads => &FOLDERID_Downloads,
         KnownFolder::Documents => &FOLDERID_Documents,
         KnownFolder::Desktop => &FOLDERID_Desktop,
@@ -344,7 +480,10 @@ fn known_folder(f: KnownFolder) -> Result<HSTRING, String> {
     };
     // SAFETY: the returned string is copied, then freed by the PWSTR's owner below.
     unsafe {
-        let p = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None).map_err(|e| format!("open: folder: {e}"))?;
+        let p = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None).map_err(|e| match f {
+            KnownFolder::Screenshots => "files_folder: Windows has no folder of screenshots yet".to_string(),
+            _ => format!("open: folder: {e}"),
+        })?;
         let s = p.to_hstring();
         CoTaskMemFree(Some(p.0 as _));
         Ok(s)
@@ -376,6 +515,40 @@ fn scheme_registered(scheme: &str) -> bool {
         )
     };
     r == ERROR_SUCCESS
+}
+
+/// Does a program answer this scheme's links? The scheme can stay registered
+/// after its app is gone, and Windows then refuses the link (error 31).
+#[doc(hidden)]
+pub fn answers(scheme: &str) -> bool {
+    if !scheme_registered(scheme) {
+        return false;
+    }
+    let ask = |what: ASSOCSTR| -> Option<String> {
+        let mut buf = [0u16; 1024];
+        let mut size = buf.len() as u32;
+        // SAFETY: `size` is the buffer's length in characters; the strings
+        // live for the call.
+        let r = unsafe {
+            AssocQueryStringW(
+                ASSOCF_IS_PROTOCOL,
+                what,
+                &HSTRING::from(scheme),
+                w!("open"),
+                Some(PWSTR(buf.as_mut_ptr())),
+                &mut size,
+            )
+        };
+        r.is_ok().then(|| {
+            let end = buf.iter().position(|c| *c == 0).unwrap_or(buf.len());
+            String::from_utf16_lossy(&buf[..end])
+        })
+    };
+    // A Store app has no program file here, only an id or a handler.
+    ask(ASSOCSTR_EXECUTABLE).is_some_and(|exe| Path::new(&exe).is_file())
+        || [ASSOCSTR_APPID, ASSOCSTR_DELEGATEEXECUTE]
+            .into_iter()
+            .any(|w| ask(w).is_some_and(|s| !s.is_empty()))
 }
 
 /// A text value of the registry ("" is the key's default value).
@@ -443,13 +616,85 @@ fn open_profile(b: &'static Browser, asked: Option<&str>) -> Result<Option<&'sta
     };
     let Some(exe) = browser_exe(b) else { return Ok(None) };
     // `dir` is one of the browser's own folders, letters and digits only.
-    shell_open(
+    let via = shell_open(
         &HSTRING::from(exe),
         &format!("--profile-directory=\"{dir}\""),
         "open-app",
         b.name,
-    )
-    .map(Some)
+    )?;
+    let front = window::front();
+    let came = via != "open-starting"
+        && window::list()
+            .iter()
+            .any(|(h, w)| *h == front && w.exe.eq_ignore_ascii_case(b.exe));
+    *PROFILE_OF.lock().unwrap_or_else(|p| p.into_inner()) = came.then_some((front, dir));
+    Ok(Some(via))
+}
+
+/// The window of the profile opened last, and its folder. Nothing on a
+/// browser's window says whose profile it is.
+static PROFILE_OF: Mutex<Option<(isize, String)>> = Mutex::new(None);
+
+/// `open TARGET` for a web page, when the window in front is that browser on
+/// a new, empty page: the window, and the address to go to in it. Opening
+/// the browser and then searching left the empty page beside the search
+/// (0.9.18). A page with something on it is left alone.
+pub fn in_blank_page(target: &str) -> Option<(isize, String)> {
+    let (head, url) = launch::web_page(target)?;
+    let (h, w) = window::list().into_iter().next()?;
+    if h != window::front() || w.minimized || !launch::blank_page(&w.title) {
+        return None;
+    }
+    let (name, profile) = launch::split_profile(&head);
+    let b = if launch::is_any_browser(name) {
+        launch::browser_by_prog_id(&default_browser_id()?)?
+    } else {
+        launch::browser_named(name)?
+    };
+    if !w.exe.eq_ignore_ascii_case(b.exe) {
+        return None;
+    }
+    if profile.is_some() {
+        let all = local_state(b).map(|s| launch::profiles(&s)).unwrap_or_default();
+        let asked = launch::pick_profile(b, &all, profile, true).ok()?;
+        let known = PROFILE_OF.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        // Whose window it is has to be known, not guessed.
+        if let Some(dir) = asked
+            && known != Some((h, dir))
+        {
+            return None;
+        }
+    }
+    Some((h, url))
+}
+
+/// Has the page in window `h` something on it now? Waited for as long as a
+/// link's page is.
+pub fn page_came(h: isize) -> bool {
+    window::seen(|| !launch::blank_page(&probe::title(h)), LINK_SEEN_WAIT)
+}
+
+/// `url` in the browser `head` names ("Edge", "Chrome profile Work"): a new
+/// tab where it is open already, and in the profile asked for.
+fn page_in(head: &str, url: &str) -> Result<&'static str, String> {
+    let (name, profile) = launch::split_profile(head);
+    let id = launch::is_any_browser(name).then(default_browser_id).flatten();
+    let b = match id.as_deref().and_then(launch::browser_by_prog_id) {
+        Some(b) => b,
+        None if launch::is_any_browser(name) => return shell_open(&HSTRING::from(url), "", "open-link", ""),
+        None => launch::browser_named(name).ok_or("open_not_found: no such browser")?,
+    };
+    let all = local_state(b).map(|s| launch::profiles(&s)).unwrap_or_default();
+    let open_now = window::list().iter().any(|(_, w)| w.exe.eq_ignore_ascii_case(b.exe));
+    let dir = launch::pick_profile(b, &all, profile, open_now)?;
+    let exe = browser_exe(b).ok_or_else(|| format!("open_not_found: {} is not installed", b.name))?;
+    // `dir` is one of the browser's own folders, letters and digits only, and
+    // `browser_page` lets no quote or space into `url`.
+    let args = match dir {
+        Some(dir) => format!("--profile-directory=\"{dir}\" \"{url}\""),
+        None => format!("\"{url}\""),
+    };
+    shell_open(&HSTRING::from(exe), &args, "open-link", b.name)
 }
 
 /// The default browser when it is none of `launch::BROWSERS`: its own
@@ -480,6 +725,30 @@ fn show_window(h: isize) -> Result<&'static str, String> {
     Ok("open-switch")
 }
 
+/// A folder, or a document in its own program. One that is open already
+/// comes to the front.
+fn open_item(path: &Path) -> Result<&'static str, String> {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+    if path.is_dir() {
+        // The title is "Trip", "Trip - File Explorer" or "Trip and 1 more tab";
+        // which folder of that name it is, the window itself knows.
+        let open = window::list()
+            .into_iter()
+            .find(|(h, w)| w.folder && w.title.starts_with(&name) && shell::shows(*h, path));
+        if let Some((h, _)) = open {
+            return show_window(h);
+        }
+        return shell_open(&HSTRING::from(path.as_os_str()), "", "open-folder", "");
+    }
+    if !launch::is_document(&name) {
+        return Err("denied: Windolive opens documents, not programs or scripts, by their file".into());
+    }
+    shell_open(&HSTRING::from(path.as_os_str()), "", "open-file", "")
+}
+
 /// Start or switch to `target` (see `crate::launch`). Returns `observed.via`.
 pub fn open(target: &str) -> Result<&'static str, String> {
     if let Some((at, words)) = launch::file_search(target) {
@@ -490,9 +759,30 @@ pub fn open(target: &str) -> Result<&'static str, String> {
         let link = launch::search_link(&path, words);
         return shell_open(&HSTRING::from(link), "", "open-folder", "");
     }
+    if target.trim().eq_ignore_ascii_case("last recording") {
+        let video = super::record::last().ok_or("open_not_found: there is no screen recording on this computer")?;
+        return open_item(&video);
+    }
+    if target.trim().eq_ignore_ascii_case("recordings folder") {
+        // The folder the last recording is in: the one the person asks for
+        // right after making it. With no recording yet, Windows' own folder.
+        let folder = super::record::folder()
+            .ok_or("open_not_found: there is no folder of screen recordings on this computer")?;
+        return open_item(&folder);
+    }
+    if let Some(link) = launch::store_search(target) {
+        return shell_open(&HSTRING::from(link), "", "open-app", "");
+    }
+    if let Some(page) = launch::browser_page(target) {
+        let (head, url) = page?;
+        return page_in(head, &url);
+    }
     if let Some(new) = launch::new_folder(target) {
         let (at, name) = new?;
-        return make_folder(&PathBuf::from(known_folder(at)?.to_os_string()), name);
+        return make_folder(&super::files::dir(&at)?, name);
+    }
+    if launch::inside_folder(target) {
+        return open_item(&super::files::item(target)?);
     }
     // A link needs no list of what is installed or open.
     if let Some(Ok(Launch::Link(url))) = launch::direct(target) {
@@ -530,17 +820,24 @@ pub fn open(target: &str) -> Result<&'static str, String> {
     };
     let pick = |installed: &AppList| {
         let names: Vec<String> = installed.iter().map(|(n, _)| n.clone()).collect();
-        launch::resolve_with(target, &named, &names, &scheme_registered)
+        launch::resolve_with(target, &named, &names, &answers)
     };
     let mut found = pick(&installed);
     if !just_read && matches!(&found, Err(e) if e.starts_with("open_not_found")) {
         installed = apps(true).0;
         found = pick(&installed);
     }
+    if matches!(&found, Err(e) if e.starts_with("open_not_found"))
+        && let Ok(dir) = launch::place(target).and_then(|p| super::files::dir(&p))
+    {
+        return open_item(&dir); // "Desktop Trip", or just the folder's name
+    }
     match found.map_err(with_taskbar)? {
-        Launch::Link(url) => shell_open(&HSTRING::from(url), "", "open-link", ""),
+        Launch::Link(url) if url.starts_with("https:") => shell_open(&HSTRING::from(url), "", "open-link", ""),
+        // An app by its own link.
+        Launch::Link(url) => open_app(target, Way::Link(url), ""),
         Launch::Folder(f) => shell_open(&known_folder(f)?, "", "open-folder", ""),
-        Launch::Shortcut(i) => shell_open(&installed[i].1, "", "open-app", &installed[i].0),
+        Launch::Shortcut(i) => open_app(target, Way::Listed(installed[i].1.to_string()), &installed[i].0),
         Launch::System(exe) => shell_open(&HSTRING::from(exe), "", "open-app", target),
         Launch::Switch(i) => show_window(windows[i].0),
     }

@@ -78,6 +78,7 @@ class GeminiLiveBackend:
         self.config = LiveSessionConfig(
             input_audio_transcription=True,
             silence_duration_ms=silence_ms,
+            proactive_audio=True,
             proactive_video=proactive_video,
             thinking_level=thinking_level,
             media_resolution=media_resolution,
@@ -127,6 +128,7 @@ class GeminiLiveBackend:
 
     async def events(self) -> AsyncIterator[LiveEvent]:
         s = self.session
+        words, cut = "", False  # what the person said and was not closed yet; the reply was cut off
         while True:
             try:
                 msg = await s.recv_message()
@@ -156,13 +158,16 @@ class GeminiLiveBackend:
             if isinstance(sc, dict):
                 tx = sc.get("inputTranscription")
                 if isinstance(tx, dict) and tx.get("text"):
-                    yield LiveEvent("transcript_in", text=tx["text"], final=bool(tx.get("finished")))
+                    finished = bool(tx.get("finished"))
+                    words = "" if finished else words + tx["text"]
+                    yield LiveEvent("transcript_in", text=tx["text"], final=finished)
                 # Text riding on the interrupted message is the tail of the
                 # reply just cut off. LiveAgent clears its reply on
                 # "interrupted", so yielding that tail after it would open the
                 # next reply with it. Display only: audio is left as it was.
                 interrupted = bool(sc.get("interrupted"))
                 if interrupted:
+                    cut = True
                     yield LiveEvent("interrupted")
                 turn = sc.get("modelTurn")
                 if isinstance(turn, dict):
@@ -178,6 +183,13 @@ class GeminiLiveBackend:
                 if isinstance(out, dict) and out.get("text") and not interrupted:
                     yield LiveEvent("transcript_out", text=out["text"])
                 if sc.get("turnComplete") and sc.get("interactionStatus") != "IN_PROGRESS":
+                    # Google does not say when the person's words are whole.
+                    # They are when the reply to them has ended; after a cut
+                    # they are the start of what the person is saying now.
+                    if words.strip() and not cut:
+                        yield LiveEvent("transcript_in", text=words, final=True, late=True)
+                        words = ""
+                    cut = False
                     yield LiveEvent("turn_complete")
             meta = msg.get("usageMetadata")
             if isinstance(meta, dict):

@@ -112,3 +112,19 @@ def test_the_desktop_is_taken_back_by_bringing_the_windows_back():
     from windolive.fast import undo
 
     assert undo.reverse(("window desktop",)) == ("window restore_all",)
+
+
+@run
+async def test_a_program_that_was_too_slow_is_not_a_program_without_controls():
+    """A window that does not answer its reader: the planner is told that there
+    is no list, and asks again for the next picture. It is not counted as a
+    client that never answers."""
+    slow = {"query_id": "q", "elements": [], "unread": True}
+    good = {"query_id": "q", "table": "t2", "frame": [200, 100], "elements": [SORT]}
+    ask, asked = answers(slow, slow, slow, slow, good)
+    els = FrontElements(ask)
+    for seq in range(1, 5):
+        assert await els.wait_for(seq, 200, 100) is None
+        assert els.unread
+    assert await els.wait_for(5, 200, 100)
+    assert not els.unread and len(asked) == 5

@@ -160,6 +160,10 @@ try {
   Write-Host "1. install $OldVersion"
   Invoke-Msiexec @("/i", "`"$OldMsi`"", "/qn", "/norestart", "/l*v", "`"$(Join-Path $Work 'install-old.log')`"")
   if ((Get-InstalledVersion) -ne $OldVersion) { throw "Apps and features shows $(Get-InstalledVersion), expected $OldVersion" }
+  # A desktop shortcut the person deletes stays deleted through updates.
+  $DesktopLink = Join-Path $env:PUBLIC "Desktop\Windolive.lnk"
+  if (-not (Test-Path -LiteralPath $DesktopLink)) { throw "no desktop shortcut at $DesktopLink" }
+  Remove-Item -LiteralPath $DesktopLink
   # The real public key ships in the installed brain (no key: no updates, ever).
   $Brain = Join-Path $InstallDir "brain\python\python.exe"
   & $Brain -I -B -c "from windolive import update; k = update.load_keys(); assert k, 'no update key'; print('installed brain: update keys', len(k))"
@@ -188,6 +192,7 @@ try {
   Wait-Until { (Read-Shared $UpdateLog) -match "Updated to Windolive $([regex]::Escape($NewVersion))\." } 600 "the update to $NewVersion"
   if ((Get-InstalledVersion) -ne $NewVersion) { Show-Logs; throw "Apps and features shows $(Get-InstalledVersion), expected $NewVersion" }
   Wait-Until { (Get-MainTitle) -eq "Windolive $NewVersion" } 60 "the $NewVersion app to run"
+  if (Test-Path -LiteralPath $DesktopLink) { throw "the update brought back the desktop shortcut the person deleted" }
   Write-Host "   updated: Apps and features shows $NewVersion and the $NewVersion app runs"
 
   Write-Host "4. $BadVersion never says it works: the updater must go back to $NewVersion"

@@ -16,17 +16,47 @@ const GAP: &str = "\r\n\r\n";
 /// The last request in the command log and everything done for it. None
 /// when nothing was asked yet.
 pub fn last_request(entries: &[Entry], arabic: bool) -> Option<String> {
+    request_at(entries, last_start(entries)?, arabic)
+}
+
+/// Where the last request starts in the command log.
+pub fn last_start(entries: &[Entry]) -> Option<usize> {
     let task = entries.iter().rposition(|e| e.kind == Kind::Task);
     let you = entries.iter().rposition(|e| e.kind == Kind::You);
     // In a conversation the words said come before the task made of them.
-    let from = match (you, task) {
-        (Some(y), Some(t)) if y < t => entries[..t].iter().rposition(|e| e.kind == Kind::You).unwrap_or(t),
-        (Some(y), _) => y,
-        (None, Some(t)) => t,
-        (None, None) => return None,
-    };
-    let lines: Vec<String> = entries[from..].iter().map(|e| line(e, arabic)).collect();
-    Some(lines.join("\r\n"))
+    match (you, task) {
+        (Some(y), Some(t)) if y < t => Some(entries[..t].iter().rposition(|e| e.kind == Kind::You).unwrap_or(t)),
+        (Some(y), _) => Some(y),
+        (None, Some(t)) => Some(t),
+        (None, None) => None,
+    }
+}
+
+/// The request that starts at `from` and everything done for it, up to the
+/// next request. "It got me wrong" is often pressed before the step it is
+/// about has come back, so the record is written a moment later from here:
+/// taken at the press it held the words and no step (0.9.10).
+pub fn request_at(entries: &[Entry], from: usize, arabic: bool) -> Option<String> {
+    let rest = entries.get(from..)?;
+    let mut tasks = 0;
+    let mut end = rest.len();
+    for (i, e) in rest.iter().enumerate() {
+        let next = match e.kind {
+            Kind::You => i > 0,
+            // The task made of the words said is this request's own.
+            Kind::Task => {
+                tasks += 1;
+                tasks > 1 || (i > 0 && rest[0].kind == Kind::Task)
+            }
+            _ => false,
+        };
+        if next {
+            end = i;
+            break;
+        }
+    }
+    let lines: Vec<String> = rest[..end].iter().map(|e| line(e, arabic)).collect();
+    (!lines.is_empty()).then(|| lines.join("\r\n"))
 }
 
 fn line(e: &Entry, arabic: bool) -> String {
@@ -38,7 +68,7 @@ fn line(e: &Entry, arabic: bool) -> String {
 }
 
 /// A step without the text it typed (it may be a message or a password).
-fn without_typed(step: &str) -> String {
+pub(crate) fn without_typed(step: &str) -> String {
     for lead in ["كتابة: ", "Type "] {
         if let Some(t) = step.strip_prefix(lead) {
             return format!("{lead}({})", t.chars().count());
@@ -117,6 +147,25 @@ mod tests {
         let one = last_request(&log(&["task: Open Word", "error: x"]).entries(), false).unwrap();
         assert!(one.contains("Open Word"));
         assert_eq!(last_request(&log(&["say: hi"]).entries(), true), None);
+    }
+
+    #[test]
+    fn the_record_is_one_request_with_the_steps_that_came_after_the_press() {
+        // Pressed right after "task": the step and the result arrive later.
+        let mut l = log(&["task: Open Word"]);
+        let at = last_start(&l.entries()).unwrap();
+        for line in [
+            "step 1: open \"Word\" (done)",
+            "say: opened",
+            "task: Open Paint",
+            "step 1: open \"Paint\" (done)",
+        ] {
+            l.push(line, "10:00:01", false);
+        }
+        let one = request_at(&l.entries(), at, false).unwrap();
+        assert!(one.contains("Word") && one.contains("opened"), "{one}");
+        assert!(!one.contains("Paint"), "{one}");
+        assert_eq!(request_at(&l.entries(), 99, false), None);
     }
 
     #[test]

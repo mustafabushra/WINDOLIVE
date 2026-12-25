@@ -12,6 +12,8 @@ use windolive_pycompat::re::PyRe;
 use windolive_pycompat::text::{is_printable, is_space, lower, nfkc_has_url_delimiter, strip};
 
 pub const REFUSED: &str = "open_scheme_refused: use an HTTP or HTTPS link or a mailto draft";
+/// Gmail's own compose page: it opens filled in and sends nothing.
+const GMAIL_COMPOSE: &str = "https://mail.google.com/mail/?view=cm&fs=1";
 pub const INVALID: &str = "open_invalid_url: check the address and encode spaces as %20";
 
 /// Why `open` refuses `name`, or None. A plain app or folder name (no
@@ -23,13 +25,28 @@ pub fn link_error(name: &str) -> Option<&'static str> {
     if !matches!(scheme.as_str(), "http" | "https" | "mailto") {
         return Some(REFUSED);
     }
-    if has_bad_char(name) || !is_printable(&unquote(name)) {
+    if has_bad_char(name) || !readable(name) {
         return Some(INVALID);
     }
     if url_ok(name, colon, &scheme) {
         None
     } else {
         Some(INVALID)
+    }
+}
+
+/// `_readable`: no control character, also not an encoded one, but for a line
+/// break in the text of a message on Gmail's compose page.
+fn readable(link: &str) -> bool {
+    match link.strip_prefix(GMAIL_COMPOSE) {
+        Some(rest) if rest.starts_with('&') && !link.contains('#') => rest.split('&').all(|field| {
+            if field.starts_with("body=") {
+                is_printable(&unquote(&field.replace("%0a", "").replace("%0A", "")))
+            } else {
+                is_printable(&unquote(field))
+            }
+        }),
+        _ => is_printable(&unquote(link)),
     }
 }
 
@@ -336,6 +353,29 @@ mod tests {
             ("mailto:a,b@example.org", INVALID),
         ] {
             assert_eq!(link_error(bad), Some(why), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_line_break_only_in_the_text_of_a_gmail_message() {
+        for ok in [
+            "https://mail.google.com/mail/?view=cm&fs=1&body=a%0A%0ab",
+            "https://mail.google.com/mail/?view=cm&fs=1&to=a@example.org&su=x&body=a%0Ab",
+        ] {
+            assert_eq!(link_error(ok), None, "{ok}");
+        }
+        for bad in [
+            "https://mail.google.com/mail/?view=cm&fs=1&body=a%0D%0Ab",
+            "https://mail.google.com/mail/?view=cm&fs=1&body=a%00b",
+            "https://mail.google.com/mail/?view=cm&fs=1&su=a%0Ab&body=x",
+            "https://mail.google.com/mail/?view=cm&fs=1&to=a%0Ab",
+            "https://mail.google.com/mail/?view=cm&fs=1&body=x#body=a%0Ab",
+            "https://mail.google.com/mail/?body=a%0Ab",
+            "https://mail.google.com.example.org/mail/?view=cm&fs=1&body=a%0Ab",
+            "https://example.org/?body=a%0Ab",
+            "mailto:a@example.org?body=a%0Ab",
+        ] {
+            assert_eq!(link_error(bad), Some(INVALID), "{bad}");
         }
     }
 
