@@ -48,12 +48,11 @@
   $$(".fvis").forEach(el => io2.observe(el));
 
   /* ---------- settings viewer ---------- */
-  const stabs = $$(".stabs button");
-  const showPane = name => {
-    stabs.forEach(b => b.setAttribute("aria-selected", b.dataset.s === name));
-    $$(".spane").forEach(p => { p.hidden = p.id !== "sp-" + name; });
+  const showPane = (name, v = $(".setv")) => {
+    $$(".stabs button", v).forEach(b => b.setAttribute("aria-selected", b.dataset.s === name));
+    $$(".spane", v).forEach(p => { p.hidden = p.dataset.p !== name; });
   };
-  stabs.forEach(b => b.addEventListener("click", () => showPane(b.dataset.s)));
+  $$(".setv").forEach(v => $$(".stabs button", v).forEach(b => b.addEventListener("click", () => showPane(b.dataset.s, v))));
 
   /* ---------- copy ---------- */
   $$(".copy").forEach(b => b.addEventListener("click", async () => {

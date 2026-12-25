@@ -410,6 +410,19 @@ details p{margin:0 0 22px;color:var(--mute);max-width:720px}
 @keyframes type{0%{width:0}55%,90%{width:9.2em}100%{width:0}}
 @keyframes mp{0%{left:20%;top:80%}40%{left:30%;top:42%}55%{left:30%;top:42%}80%{left:80%;top:42%}100%{left:80%;top:42%}}
 
+/* guide, try-list, what's new */
+.guide{list-style:none;margin:0;padding:0;display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:16px}
+.guide .keys{white-space:nowrap}
+.try{list-style:none;margin:0 auto;padding:0;max-width:980px;display:flex;flex-wrap:wrap;justify-content:center;gap:10px}
+.try li{background:rgba(255,255,255,.03);border:1px solid var(--line);border-radius:999px;padding:9px 18px;color:var(--text);font-size:15.5px}
+.try q{quotes:"«" "»"}
+html[lang=en] .try q{quotes:"“" "”"}
+.feats{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:16px}
+.ft{background:var(--card);border:1px solid var(--line);border-radius:var(--r);padding:24px;transition:transform .3s,border-color .3s}
+.ft:hover{transform:translateY(-4px);border-color:rgba(0,180,255,.4)}
+.ft h3{font-size:19px;margin:0 0 8px}
+.ft p{margin:0;color:var(--mute);font-size:15px}
+.pagev{max-width:860px}
 @media (max-width:1080px){
   .links{display:none;position:absolute;top:100%;inset-inline:12px;flex-direction:column;background:rgba(9,13,26,.97);border:1px solid var(--line2);border-radius:18px;padding:10px;-webkit-backdrop-filter:blur(18px);backdrop-filter:blur(18px)}
   .links.open{display:flex}
@@ -417,7 +430,8 @@ details p{margin:0 0 22px;color:var(--mute);max-width:720px}
   .menu{display:block}
   .hero{grid-template-columns:1fr}
   .sgrid{grid-template-columns:repeat(2,minmax(0,1fr))}
-  .uses,.bento{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .uses,.bento,.feats{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .guide{grid-template-columns:repeat(2,minmax(0,1fr))}
   .bx.big{grid-row:auto}
 }
 @media (max-width:760px){
@@ -431,7 +445,7 @@ details p{margin:0 0 22px;color:var(--mute);max-width:720px}
   .gh-t,.nav-dl{display:none}
 }
 @media (max-width:600px){
-  .states,.marks,.sgrid,.uses,.bento{grid-template-columns:1fr}
+  .states,.marks,.sgrid,.uses,.bento,.feats,.guide{grid-template-columns:1fr}
   .st{padding:14px}
   .askc{font-size:11.5px}
   .v-safe{gap:8px}
