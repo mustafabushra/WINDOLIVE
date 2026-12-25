@@ -62,9 +62,10 @@ pub fn packaged() -> bool {
 /// Runs `f` on a thread of its own (Windows Runtime calls that wait must
 /// not run on the window's thread) and waits a bounded time for it.
 fn off_thread<T: Send + 'static>(f: impl FnOnce() -> Result<T, String> + Send + 'static) -> Result<T, String> {
+    super::keep_windows_runtime();
     let (tx, rx) = channel();
     std::thread::spawn(move || {
-        // SAFETY: an apartment for this thread alone, which ends with it.
+        // SAFETY: joins the shared apartment for the life of this thread.
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         }

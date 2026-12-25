@@ -41,9 +41,10 @@ fn switch(on: bool) -> windows::core::Result<Result<&'static str, String>> {
 
 /// `window bluetooth_on` and `window bluetooth_off`.
 pub fn bluetooth(on: bool) -> Result<&'static str, String> {
+    super::keep_windows_runtime();
     let (tx, rx) = channel();
     std::thread::spawn(move || {
-        // SAFETY: an apartment for this thread alone, which ends with it.
+        // SAFETY: joins the shared apartment for the life of this thread.
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         }
