@@ -15,6 +15,9 @@
     root.dir = l === "ar" ? "rtl" : "ltr";
     try { localStorage.setItem("wl-lang", l); } catch (e) {}
     buildTabs();
+    // Some Settings sections have only an Arabic picture.
+    showPane("ai");
+    if (stage && run) play(cur);
   };
   const q = new URLSearchParams(location.search).get("lang");
   let saved = null;
@@ -43,6 +46,13 @@
   root.classList.add("js");
   const io2 = new IntersectionObserver(es => es.forEach(e => e.target.classList.toggle("in", e.isIntersecting)), { threshold: .3 });
   $$(".fvis").forEach(el => io2.observe(el));
+
+  /* ---------- settings viewer ---------- */
+  const showPane = (name, v = $(".setv")) => {
+    $$(".stabs button", v).forEach(b => b.setAttribute("aria-selected", b.dataset.s === name));
+    $$(".spane", v).forEach(p => { p.hidden = p.dataset.p !== name; });
+  };
+  $$(".setv").forEach(v => $$(".stabs button", v).forEach(b => b.addEventListener("click", () => showPane(b.dataset.s, v))));
 
   /* ---------- copy ---------- */
   $$(".copy").forEach(b => b.addEventListener("click", async () => {
@@ -97,42 +107,50 @@
   }).catch(() => {});
 
   /* ---------- hero demo ---------- */
-  const stage = $("#stage"), bar = $("#lbar"), btext = $("#ltext"), ptr = $("#ptr"), rip = $("#ripple"), ask = $("#ask"), tabsEl = $("#scen");
+  const stage = $("#stage"), bar = $("#lbar"), btext = $("#ltext"), lstate = $("#lstate"), ptr = $("#ptr"), ring = $("#pring"), rip = $("#ripple"), ask = $("#ask"), tabsEl = $("#scen");
   const apps = Object.fromEntries($$(".app", stage).map(a => [a.dataset.app, a]));
 
   const SCENES = [
     { app: "chrome", tab: { ar: "ابحث في النت", en: "Search the web" },
       say: { ar: "افتح كروم ودوّر رحلات من جدة إلى تبوك", en: "Open Chrome and find flights from Jeddah to Tabuk" },
       steps: [
-        ["bar", "work", "Opening Chrome…"], ["open"], ["wait", 500],
-        ["move", "search"], ["click"], ["bar", "work", "Typing the search…"],
+        ["bar", "work", { ar: "أفتح كروم…", en: "Opening Chrome…" }], ["open"], ["wait", 500],
+        ["move", "search"], ["click"], ["bar", "work", { ar: "أكتب البحث…", en: "Typing the search…" }],
         ["type", "search", { ar: "رحلات جدة إلى تبوك", en: "flights Jeddah to Tabuk" }],
-        ["bar", "work", "Pressing Enter, then checking the page…"], ["add", "res"], ["wait", 900],
-        ["bar", "done", "Done: 3 flights found, cheapest first"] ] },
+        ["bar", "work", { ar: "أضغط Enter وأتأكد من الصفحة…", en: "Pressing Enter, then checking the page…" }], ["add", "res"], ["wait", 900],
+        ["bar", "done", { ar: "لقيت 3 رحلات، الأرخص أول", en: "3 flights found, cheapest first" }] ] },
     { app: "pad", tab: { ar: "اكتب ملاحظة", en: "Write a note" },
       say: { ar: "افتح المفكرة واكتب قائمة المقاضي", en: "Open Notepad and write a shopping list" },
       steps: [
-        ["bar", "work", "Opening Notepad…"], ["open"], ["wait", 400], ["moveXY", 30, 40],
-        ["bar", "work", "Typing…"],
+        ["bar", "work", { ar: "أفتح المفكرة…", en: "Opening Notepad…" }], ["open"], ["wait", 400], ["moveXY", 30, 40],
+        ["bar", "work", { ar: "أكتب…", en: "Typing…" }],
         ["type", "pad", { ar: "قائمة المقاضي:\n- حليب\n- خبز\n- قهوة\n- تمر", en: "Shopping list:\n- Milk\n- Bread\n- Coffee\n- Dates" }],
-        ["bar", "done", "Done"] ] },
+        ["bar", "done", { ar: "كتبت القائمة في المفكرة", en: "The list is in Notepad" }] ] },
     { app: "set", tab: { ar: "غيّر الإعدادات", en: "Change settings" },
       say: { ar: "شغّل الوضع الداكن", en: "Turn on dark mode" },
       steps: [
-        ["bar", "work", "Opening Settings › Colors…"], ["open"], ["wait", 500],
+        ["bar", "work", { ar: "أفتح إعدادات الألوان…", en: "Opening Settings › Colors…" }], ["open"], ["wait", 500],
         ["move", "dark"], ["click"], ["dark"], ["wait", 700],
-        ["bar", "done", "Done: dark mode is on"] ] },
+        ["bar", "done", { ar: "الوضع الداكن اشتغل", en: "Dark mode is on" }] ] },
     { app: "mail", tab: { ar: "أرسل إيميل", en: "Send an email" },
       say: { ar: "ارسل لأحمد إيميل إني بتأخر نص ساعة", en: "Email Ahmed that I'll be 30 minutes late" },
       steps: [
-        ["bar", "work", "Opening Outlook…"], ["open"], ["wait", 400],
+        ["bar", "work", { ar: "أفتح Outlook…", en: "Opening Outlook…" }], ["open"], ["wait", 400],
         ["type", "to", { ar: "أحمد", en: "Ahmed" }],
         ["type", "subj", { ar: "تأخير بسيط", en: "Running late" }],
         ["type", "mbody", { ar: "هلا أحمد، بتأخر نص ساعة. آسف!", en: "Hi Ahmed, I'll be 30 minutes late. Sorry!" }],
-        ["move", "send"], ["bar", "ask", "Allow this step? Send this email"], ["ask"], ["wait", 1300],
+        ["move", "send"], ["bar", "work", { ar: "أستأذنك قبل الإرسال", en: "Asking you before sending" }], ["ask"], ["wait", 1300],
         ["move", "yes"], ["click"], ["unask"], ["add", "sent"], ["wait", 300],
-        ["bar", "done", "Sent. Done"] ] }
+        ["bar", "done", { ar: "أرسلت الإيميل لأحمد", en: "Email sent to Ahmed" }] ] }
   ];
+
+  const STATE = {
+    hear: { ar: "أسمعك", en: "Listening" },
+    think: { ar: "يفكر", en: "Thinking" },
+    work: { ar: "يشتغل", en: "Working" },
+    done: { ar: "تم", en: "Done" }
+  };
+  const LISTEN = { ar: "مباشر: أسمعك. كلمني.", en: "Live: I'm listening. Talk to me." };
 
   let cur = 0, run = 0, timer = null;
 
@@ -153,11 +171,13 @@
     });
   }
 
-  function setBar(tone, text, rtl) {
+  function setBar(tone, text) {
     btext.style.opacity = 0;
     setTimeout(() => {
       btext.textContent = text;
-      bar.className = "lbar " + tone + (rtl ? " rtl" : "");
+      lstate.textContent = STATE[tone][lang];
+      bar.className = "lbar " + tone;
+      ring.classList.toggle("on", tone === "work");
       btext.style.opacity = 1;
     }, 180);
   }
@@ -166,7 +186,7 @@
     const s = stage.getBoundingClientRect(), r = el.getBoundingClientRect();
     return [((r.left + r.width * .5 - s.left) / s.width) * 100, ((r.top + r.height * .55 - s.top) / s.height) * 100];
   }
-  function moveTo(x, y) { ptr.style.left = x + "%"; ptr.style.top = y + "%"; }
+  function moveTo(x, y) { [ptr, ring].forEach(el => { el.style.left = x + "%"; el.style.top = y + "%"; }); }
 
   function reset() {
     Object.values(apps).forEach(a => a.classList.remove("show", "res", "sent"));
@@ -203,16 +223,15 @@
     requestAnimationFrame(() => { pgEl.style.transition = "width 11s linear"; pgEl.style.width = "100%"; });
 
     moveTo(50, 78);
-    bar.classList.add("hear");
-    setBar("hear", "Live: I'm listening. Talk to me.");
+    setBar("hear", LISTEN[lang]);
     await wait(1100); if (id !== run) return;
-    setBar("hear", "“" + sc.say[lang] + "”", lang === "ar");
+    setBar("think", sc.say[lang]);
     await wait(1900); if (id !== run) return;
 
     for (const st of sc.steps) {
       if (id !== run) return;
       const [k, a, b] = st;
-      if (k === "bar") { setBar(a, b); await wait(500); }
+      if (k === "bar") { setBar(a, b[lang]); await wait(500); }
       else if (k === "open") { app.classList.add("show"); if (tb) tb.classList.add("on"); }
       else if (k === "wait") await wait(a);
       else if (k === "move") {
@@ -245,8 +264,7 @@
     if (reduce) {
       apps.chrome.classList.add("show", "res");
       $('[data-type="search"]', stage).textContent = "رحلات جدة إلى تبوك";
-      bar.className = "lbar done";
-      btext.textContent = "Done";
+      setBar("done", SCENES[0].steps.at(-1)[2][lang]);
     } else {
       // Only run the demo while it is on screen.
       let started = false;
