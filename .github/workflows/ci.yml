@@ -289,6 +289,47 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "the MSI is incomplete (see above)" }
           clients/windows/packaging/check-msi.ps1 -Msi $msi[0].FullName
 
+  # The Microsoft Store package (MSIX), from the same staged files as the
+  # MSI: built, installed on this machine as Windows installs a Store app,
+  # started and removed (check-msix.ps1). The Store signs it after
+  # certification; nothing here signs the package that is kept, publishes or
+  # uploads to the Store. The built package is kept as an artifact, to try on
+  # a PC or to upload by hand in Partner Center.
+  msix:
+    name: msix
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: Rust toolchain (pinned)
+        shell: bash
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --no-self-update
+          rustup default "$RUST_TOOLCHAIN"
+      - name: Stage the app and the brain (the MSI build)
+        shell: pwsh
+        run: clients/windows/packaging/build-msi.ps1 -HostPython python
+      - name: Build the Store package
+        shell: pwsh
+        run: clients/windows/packaging/build-msix.ps1
+      - name: Install, check and remove the Store package
+        shell: pwsh
+        run: |
+          $msix = @(Get-ChildItem clients/windows/packaging/out -Filter "Windolive-*.msix")
+          if ($msix.Count -ne 1) { throw "expected one built package, found $($msix.Count)" }
+          clients/windows/packaging/check-msix.ps1 -Msix $msix[0].FullName
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: windolive-msix
+          path: clients/windows/packaging/out/Windolive-*.msix
+          if-no-files-found: error
+          retention-days: 14
+
   # The updater on a real Windows machine: publishing a release proves
   # nothing about installed copies. Builds this version's MSI and a newer one
   # (scripts/ci/set_version.py: the newer app really reports the newer

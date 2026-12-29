@@ -24,7 +24,9 @@ PKG = ROOT / "clients/windows/packaging"
 WXS_TEXT = (PKG / "Windolive.wxs").read_text(encoding="utf-8")
 SCRIPT = (PKG / "build-msi.ps1").read_text(encoding="utf-8")
 START = (PKG / "windolive.cmd").read_text(encoding="utf-8")
-CHECK = (PKG / "check-msi.ps1").read_text(encoding="utf-8")
+# The install check, with the first start it shares with the Store package's
+# check (first-start.ps1, dot-sourced).
+CHECK = (PKG / "check-msi.ps1").read_text(encoding="utf-8") + (PKG / "first-start.ps1").read_text(encoding="utf-8")
 WORKFLOWS = {
     name: (ROOT / ".github/workflows" / name).read_text(encoding="utf-8") for name in ("ci.yml", "release.yml")
 }

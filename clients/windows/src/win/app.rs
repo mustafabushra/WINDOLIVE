@@ -353,6 +353,7 @@ right-click it and choose Quit, then start Windolive again.",
         return 0;
     }
     log(&format!("Windolive app {}", env!("CARGO_PKG_VERSION")));
+    log(&super::package::describe());
     super::cmdlog::start_history(env!("CARGO_PKG_VERSION"));
     TRACE.store(env("WINDOLIVE_APP_TRACE").as_deref() == Some("1"), Ordering::Relaxed);
     // No console: a panic's message goes to the log instead.
@@ -2857,9 +2858,11 @@ numbers, no spaces) and paste it again.",
             Err(e) => {
                 log(&format!("settings: {e}"));
                 open_mic_settings();
-                mic_note = Some(
-                    "Windows still blocks the microphone for the whole PC. Turn it on in the Settings page that just opened.",
-                );
+                mic_note = Some(if super::package::packaged() {
+                    "Windows has the microphone turned off for Windolive. Turn it on in the Settings page that just opened."
+                } else {
+                    "Windows still blocks the microphone for the whole PC. Turn it on in the Settings page that just opened."
+                });
             }
         }
     }
@@ -2879,8 +2882,12 @@ numbers, no spaces) and paste it again.",
         restart = true; // the brain reads it at start
     }
     let exe = std::env::current_exe().unwrap_or_default();
-    if let Err(e) = store::set_starts_with_windows(login, &exe) {
-        log(&e);
+    match store::set_starts_with_windows(login, &exe) {
+        Ok(()) => log(&format!(
+            "settings: start with Windows is {}",
+            if login { "on" } else { "off" }
+        )),
+        Err(e) => log(&format!("settings: {e}")),
     }
     if let Some(h) = hotkey
         && settings.hotkey.as_deref() != Some(h.label)
@@ -3702,7 +3709,13 @@ fn hide_later_any(ms: u32) {
 /// and download it with the copy to go back to. A ready update is told with
 /// a Windows notification, on the bar (now, or when the running task ends)
 /// and in the icon's menu and tooltip. WINDOLIVE_NO_UPDATE=1 turns it off.
+/// The Microsoft Store copy never checks: the Store updates it, and its
+/// folder cannot be written by an installer of ours.
 fn start_update_checks() {
+    if super::package::packaged() {
+        log("update: checks are off (the Microsoft Store updates this copy)");
+        return;
+    }
     if env("WINDOLIVE_NO_UPDATE").as_deref() == Some("1") {
         log("update: checks are off (WINDOLIVE_NO_UPDATE=1)");
         return;
@@ -3812,8 +3825,33 @@ fn tell_update(text: &str, phase: Phase) {
     hide_later_any(15000);
 }
 
+/// The Microsoft Store's own page of downloads and updates.
+fn open_store_updates() {
+    // SAFETY: a constant URI; ShellExecute copies it.
+    unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            w!("ms-windows-store://downloadsandupdates"),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
+    }
+}
+
 /// "Check for updates now" in the icon's menu.
 fn check_updates_now() {
+    if super::package::packaged() {
+        log("update: the Microsoft Store's updates page was opened");
+        open_store_updates();
+        show(
+            "The Microsoft Store updates Windolive. Its updates page just opened.",
+            Phase::Done,
+        );
+        hide_later(8000);
+        return;
+    }
     let Some(tx) = CHECK_NOW.get() else {
         show(
             "Update checks are off on this PC (WINDOLIVE_NO_UPDATE=1).",

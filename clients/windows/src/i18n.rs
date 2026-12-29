@@ -341,6 +341,10 @@ const TABLE: &[(&str, &str)] = &[
         "Windows still blocks the microphone for the whole PC. Turn it on in the Settings page that just opened.",
         "ويندوز مانع المايك للجهاز كامل. شغّله من صفحة الإعدادات اللي انفتحت الحين.",
     ),
+    (
+        "Windows has the microphone turned off for Windolive. Turn it on in the Settings page that just opened.",
+        "ويندوز مطفّي المايك عن Windolive. شغّله من صفحة الإعدادات اللي انفتحت الحين.",
+    ),
     ("Save it anyway?", "تحفظه على كل حال؟"),
     ("That does not look like a {} key.", "هذا ما يشبه مفتاح {}."),
     (
@@ -702,6 +706,10 @@ const TABLE: &[(&str, &str)] = &[
     ),
     ("Windolive is up to date ({}).", "عندك آخر نسخة من Windolive ({})."),
     ("Could not check for updates: {}", "ما قدرت أفحص عن تحديثات: {}"),
+    (
+        "The Microsoft Store updates Windolive. Its updates page just opened.",
+        "متجر مايكروسوفت هو اللي يحدّث Windolive. فتحت لك صفحة التحديثات فيه.",
+    ),
     (
         "Update checks are off on this PC (WINDOLIVE_NO_UPDATE=1).",
         "فحص التحديثات مطفّى على هالجهاز (WINDOLIVE_NO_UPDATE=1).",
