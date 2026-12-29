@@ -108,7 +108,7 @@ def test_behind_an_open_dialog_nothing_is_meant():
 
 def test_a_click_on_another_control_does_not_run():
     why = table(TALK, SENDS).aim(150, 115, "Send")
-    assert 'button "Talk"' in why and "press #2" in why
+    assert 'button "Talk"' in why and "#2 in the list" in why
 
 
 def test_the_row_around_a_control_is_not_another_control():
@@ -172,6 +172,6 @@ def test_a_click_on_the_wrong_control_is_told_to_the_model(monkeypatch):
             c = (await until(ws, "computer.commands"))["cmds"][0]
             assert c["line"].startswith("done")
             told = planner.calls[1]["messages"][1].content
-            assert 'click 37 68 "Send"' in told and "write press #3" in told
+            assert 'click 37 68 "Send"' in told and "#3 in the list" in told
 
     asyncio.run(run())

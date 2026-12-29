@@ -178,9 +178,7 @@ class ElementTable:
         # A row or a pane around the control is not another target; a control beside it is.
         other = next((o for _, o in under if element_name(o) and not _in(o, cx, cy)), None)
         if other is not None:
-            return (
-                f"that point is {element_describe(other)}, not {quote(name)}. {quote(name)} is #{n}: write press #{n}"
-            )
+            return f"that point is {element_describe(other)}, not {quote(name)}, which is #{n} in the list"
         return cx, cy
 
     def state_text(self, limit: int = 40) -> str:
