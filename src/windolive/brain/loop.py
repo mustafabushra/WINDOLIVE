@@ -24,7 +24,7 @@ from ..act.focus import FrontApp, bring_to_front
 from ..act.mapping import Mapping
 from ..clock import ActionTiming, SessionClock
 from .. import draw
-from ..elements import UNREAD, open_text
+from ..elements import UNREAD, ElementTable, open_text
 from ..commands import (
     GUIDE_VERBS,
     MAX_LABEL_CHARS,
@@ -271,6 +271,29 @@ def sends_keys(cmd: Command) -> bool:
     if cmd.verb in ("type", "press", "el_type", "el_press"):
         return True
     return cmd.verb == "hold" and cmd.args.get("key") != "mouse"
+
+
+TRAIL_LINES = 30  # how many of a run's lines the planner reads back
+TRAIL_CHARS = 160  # a line of an earlier turn, cut to this (a long text it typed)
+_NUMBERED = re.compile(r"\w+ #(\d+)\b")
+
+
+@dataclass
+class TurnStart:
+    """A turn as it began: how many lines had run, the list it was planned
+    on, and how often the screen had changed."""
+
+    turn: int
+    at: int
+    table: ElementTable | None
+    changes: int | None
+
+
+def _with_control(line: str, table: ElementTable | None) -> str:
+    """`press #12 (ok)` with the control the number stood for in that turn."""
+    m = _NUMBERED.match(line)
+    el = table.get(int(m.group(1))) if m and table is not None else None
+    return f"{line} [{element_describe(el)}]" if el else line
 
 
 @dataclass
@@ -603,6 +626,8 @@ class Brain:
         self.ax_chain = ax_chain
         self.user_idle = user_idle
         self.confirmed: list[str] = []
+        # Where each turn began (`_trail`); turn 0 is what ran before a planner was asked.
+        self._begun = [TurnStart(0, 0, None, None)]
         # Lines that ran and whose result nothing checked (`proof`): the
         # answer never says "done" over one of these without a look.
         self.unproven: list[tuple[Command, str]] = []
@@ -1001,6 +1026,40 @@ class Brain:
         # settled twice, a repeated pause): keep the first copy.
         if line not in self.feedback:
             self.feedback.append(line)
+
+    def _begins(self, turn: int) -> None:
+        """A turn is about to be planned. The same turn planned again (a
+        model blip, an unreadable reply) begins where it did."""
+        if self._begun[-1].turn != turn:
+            changes = getattr(self.ring, "changes", None)
+            self._begun.append(TurnStart(turn, len(self.confirmed), self.table, changes))
+
+    def _trail(self) -> list[str]:
+        """What this run did, a line for each turn, as the planner reads it.
+        Each turn it sees one screenshot and none of its earlier replies: a
+        bare `press #12` says nothing once the list has new numbers, so every
+        number comes with its control, and every turn with what the screen
+        did after it."""
+        out = []
+        left = TRAIL_LINES
+        ends = [*self._begun[1:], TurnStart(0, len(self.confirmed), None, getattr(self.ring, "changes", None))]
+        for start, end in reversed(list(zip(self._begun, ends))):
+            ran = self.confirmed[start.at : end.at]
+            if not ran:
+                continue
+            if left <= 0:
+                out.append("(earlier turns left out)")
+                break
+            said = [_with_control(line, start.table) for line in ran[-left:]]
+            left -= len(said)
+            if out:  # the newest turn in full
+                said = [line if len(line) <= TRAIL_CHARS else line[:TRAIL_CHARS] + "..." for line in said]
+            after = ""
+            if not self.cfg.dry_run and None not in (start.changes, end.changes):
+                moved = end.changes > start.changes
+                after = " -> the screen changed" if moved else " -> nothing changed on the screen"
+            out.append((f"turn {start.turn}" if start.turn else "before") + f": {'; '.join(said)}{after}")
+        return out[::-1]
 
     def _hit(self, x: int, y: int) -> dict | None:
         """The smallest element of this turn's table under a point, or None."""
@@ -1938,6 +1997,7 @@ class Brain:
             self.feedback.append(UNREAD)
         if told := open_text(getattr(self.elements, "open", None) or []):
             self.feedback.append(told)  # read for this frame, so never an older list
+        self._begins(turn)
         await self._looked(self.table)
         if self._stands_still():
             return 0, False  # no model is asked again
@@ -1974,7 +2034,7 @@ class Brain:
             turn=turn,
             max_turns=self.cfg.max_turns,
             held=self.executor.held.describe(),
-            confirmed=self.confirmed,
+            confirmed=self._trail(),
             feedback=self.feedback,
             tasks_summary=self.tasks.summary(),
             notes=self.tasks.notes(a.id) if a and a.status != "done" else [],  # notes(None) includes every task

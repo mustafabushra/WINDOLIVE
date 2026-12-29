@@ -885,6 +885,11 @@ TWICE = frozenset(
 )
 ONE_LINE_H = 90  # pixels: a taller box is a message or a note, not a field with one value
 ADDRESS_BAR = re.compile(r"address and search|شريط العن|العناوين", re.IGNORECASE)  # a press selects all of it
+GOING_ROUND = 2  # turns in a row with nothing new, when the model is told (config.STILL_TURNS ends the job)
+GOING_ROUND_NOTE = (
+    "The last two turns brought nothing new. Read the confirmed commands above: do not go through the same steps again. "
+    "Take another way, wait if something is still loading, or say what stops you."
+)
 CLOSE_NAMES = re.compile(r"\s*(?:close|[إا]غلاق|[أا]غلق|×|✕)(?:\s|$)", re.IGNORECASE)
 CALCULATOR = re.compile(r"calculator|حاسبة", re.IGNORECASE)
 # The Calculator's own names for its display and for the keys of a sum: the
@@ -1088,6 +1093,8 @@ class SessionBrain(Brain):
             # (MAX_AGAIN), which says that very step was repeated.
             skipped, self._again_seen = self._again > self._again_seen, self._again
             job.note_progress(brought, names, counts=not (self._cut_in or skipped))
+            if job.still == GOING_ROUND and self._long_job():
+                self.feedback.append(GOING_ROUND_NOTE)
         else:
             job.seen |= brought | names
         self._noted_once = True
