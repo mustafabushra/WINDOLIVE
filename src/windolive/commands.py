@@ -258,8 +258,12 @@ class Command:
     raw: str
     index: int = 0
     # The line as the model wrote it, when `raw` was rewritten (coordinates
-    # converted from the model's grid). Shown back to that model.
+    # converted from the model's grid, the name of its target taken off).
+    # Shown back to that model.
     source: str | None = None
+    # What a planner said a click is for (`click 640 300 "Send"`). It never
+    # leaves the brain: `raw` and `args` do not carry it.
+    name: str = ""
 
     def summary(self) -> str:
         return self.raw
@@ -512,6 +516,7 @@ def parse_line(
     index: int = 0,
     elements=None,
     menu: bool = False,
+    named: bool = False,
 ) -> Parsed | None:
     """Parse one line. Returns None for blank lines and prose.
 
@@ -519,6 +524,7 @@ def parse_line(
     with `.get(n) -> dict`, optionally `.table` for its id). Without it,
     element lines are rejected so the model falls back to coordinates.
     `menu`: the model was given the fixed commands (MENU_VERBS).
+    `named`: a click may say what it is for, `click X Y "Send"` (Command.name).
     """
     s = _clean(line)
     if not s or s.startswith("#") or s.startswith("//"):
@@ -602,6 +608,18 @@ def parse_line(
                 return bad(error)
         return Command(verb, {"text": text}, raw, index)
 
+    whole, name = rest, ""
+    if named and verb in {"click", "double"} and (said := re.fullmatch(r"([^\"']*?)\s*([\"'].*)", rest, re.S)):
+        # A name that is no use (too long, not one line) costs only itself, not the click.
+        if len(said.group(2)) > 1 and said.group(2)[-1] == said.group(2)[0]:
+            rest, name = said.group(1), _label(said.group(2)) or ""
+
+    def pointed(args: dict[str, Any]) -> Command:
+        cmd = Command(verb, args, raw, index)
+        if rest != whole:
+            cmd.raw, cmd.source, cmd.name = format_command(cmd), raw, name
+        return cmd
+
     tokens = [t for t in re.split(r"[\s,]+", rest) if t]
 
     if verb in {"move", "double"}:
@@ -610,7 +628,7 @@ def parse_line(
             return bad(f"{verb} needs X Y") if tokens and re.match(_NUM, tokens[0]) else None
         if not in_bounds(*xy):
             return bad(f"point {xy[0]},{xy[1]} outside screenshot")
-        return Command(verb, {"x": xy[0], "y": xy[1]}, raw, index)
+        return pointed({"x": xy[0], "y": xy[1]})
 
     if verb == "click":
         xy = _nums(tokens, 2)
@@ -630,7 +648,7 @@ def parse_line(
                 return bad(f"unknown click option {t!r}")
         if not 1 <= count <= 3:
             return bad("click count must be 1-3")
-        return Command("click", {"x": xy[0], "y": xy[1], "button": button, "count": count}, raw, index)
+        return pointed({"x": xy[0], "y": xy[1], "button": button, "count": count})
 
     if verb == "drag":
         v = _nums(tokens, 4)
@@ -789,7 +807,7 @@ def grid_to_frame(cmd: Command, width: int, height: int) -> Parsed:
         a["w"], a["h"] = grid_len_to_px(a["w"], width), grid_len_to_px(a["h"], height)
     if cmd.verb == "circle":
         a["r"] = grid_len_to_px(a["r"], round((width + height) / 2))
-    out = Command(cmd.verb, a, cmd.raw, cmd.index, source=cmd.raw)
+    out = Command(cmd.verb, a, cmd.raw, cmd.index, source=cmd.as_written, name=cmd.name)
     out.raw = format_command(out)
     return out
 
@@ -811,6 +829,7 @@ class LineParser:
     space: str = PIXELS
     elements: Any = None  # the element table shown to the model this turn
     menu: bool = False  # the model was given the fixed commands
+    named: bool = False  # a click may say what it is for
 
     def __post_init__(self) -> None:
         if self.space not in COORDINATE_SPACES:
@@ -841,17 +860,19 @@ class LineParser:
             if not rest or re.fullmatch(r"[A-Za-z0-9_-]+", rest) and rest.lower() not in VERBS:
                 return []
             line = rest
-        if self.space == NORM1000:
-            # Validate on the grid (0..1000 inclusive), then convert.
-            p = parse_line(
-                line, width=GRID + 1, height=GRID + 1, index=self.count, elements=self.elements, menu=self.menu
-            )
-            if isinstance(p, Command):
-                p = grid_to_frame(p, self.width, self.height)
-        else:
-            p = parse_line(
-                line, width=self.width, height=self.height, index=self.count, elements=self.elements, menu=self.menu
-            )
+        grid = self.space == NORM1000
+        p = parse_line(
+            line,
+            # On the grid: validate there (0..1000 inclusive), then convert.
+            width=GRID + 1 if grid else self.width,
+            height=GRID + 1 if grid else self.height,
+            index=self.count,
+            elements=self.elements,
+            menu=self.menu,
+            named=self.named,
+        )
+        if grid and isinstance(p, Command):
+            p = grid_to_frame(p, self.width, self.height)
         if p is None:
             if stripped:
                 self.prose.append(stripped)
