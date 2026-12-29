@@ -38,6 +38,7 @@ from ..commands import (
     coordinate_space,
     element_name,
     element_describe,
+    format_command,
     parse_line,
     quote,
 )
@@ -1204,6 +1205,23 @@ class Brain:
                 self.print(f"  {c.raw} did not run: held input is let go where the button went down")
                 return
 
+    def _aimed(self, p: Command | Rejected) -> Command | Rejected:
+        """A click that says what it is for (`click 640 300 "Send"`), held
+        against this turn's list (ElementTable.aim) before the safety gate
+        sees it, so the gate judges the control the click really presses."""
+        if not isinstance(p, Command) or not p.name or self.table is None:
+            return p
+        to = self.table.aim(p.args["x"], p.args["y"], p.name)
+        if to is None:
+            return p
+        if isinstance(to, str):
+            return Rejected(raw=p.as_written, reason=to, index=p.index)
+        moved = replace(p, args=p.args | {"x": to[0], "y": to[1]}, source=p.as_written)
+        moved.raw = format_command(moved)
+        self.print(f"aimed: {p.raw} -> {moved.raw} (on its named control)")
+        self._log("aimed", raw=p.raw, to=moved.raw)
+        return moved
+
     def _snap(self, cmd: Command) -> Command:
         """`point X Y` on an element of this turn's table becomes `point #N`:
         the client then flies to the element's exact frame (re-read when it
@@ -2011,6 +2029,7 @@ class Brain:
             space=self.space,
             elements=table if table else None,
             menu=bool(menu),
+            named=True,
         )
         queue: asyncio.Queue = asyncio.Queue()
         n_cmds = 0
@@ -2069,6 +2088,7 @@ class Brain:
                     self._log("after_rejected", turn=turn, raw=p.raw)
                     skipped.append(p.raw)
                     continue
+                p = self._aimed(p)
                 if isinstance(p, Rejected):
                     self.print(f"rejected: {p.raw!r} ({p.reason})")
                     self.feedback.append(f"rejected {p.raw!r}: {p.reason}")

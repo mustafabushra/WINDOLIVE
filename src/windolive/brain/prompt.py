@@ -276,7 +276,7 @@ type #N "text"            (focus field #N and type into it)
 focus #N                  (focus element #N)
 - Prefer these over coordinates whenever the element you need is in the list: they are faster and do not miss.
 - Elements marked (in open menu), (in open popover), (in open sheet) or (in open dialog) are on top and listed first. When one matches, use it: a control with the same name behind it may be covered.
-- Use coordinates only for things the list does not have. If an element command fails with stale_target, the app changed: use the next turn's list.
+- Use coordinates only for things the list does not have. Say what such a click is for by its visible name: click X Y "Send". A click that lands just beside that control is then put on it. If an element command fails with stale_target, the app changed: use the next turn's list.
 """
 
 

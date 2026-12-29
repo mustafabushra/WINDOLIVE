@@ -287,7 +287,6 @@ CONFIRM_S = 60  # how long a question waits for its answer; then it is a no
 CLICKS = frozenset({"click", "double"})
 # What a click is aimed at. A page, a terminal or a text is a surface: finding
 # it again says nothing about what stands at the point.
-CONTENT_ROLES = frozenset({"text", "image"})  # what a control shows, not a control
 CLICKED_ROLES = frozenset(
     {"button", "link", "tab", "menuitem", "cell", "row", "checkbox", "radio", "field", "combobox"}
 )
@@ -985,17 +984,10 @@ class SessionBrain(Brain):
         table = self.table
         if cmd.verb not in CLICKS or table is None or not table.fits(frame.width, frame.height):
             return None
-        x, y = cmd.args["x"], cmd.args["y"]
-        under = [
-            (el["w"] * el["h"], n, el)
-            for n, el in table.elements.items()
-            if el.get("role") not in CONTENT_ROLES
-            and el["x"] <= x < el["x"] + el["w"]
-            and el["y"] <= y < el["y"] + el["h"]
-        ]
+        under = table.controls_at(cmd.args["x"], cmd.args["y"])
         if not under:
             return None
-        _, n, el = min(under, key=lambda h: h[:2])
+        n, el = under[0]
         if el.get("role") not in CLICKED_ROLES:
             return None
         if not any(str(el.get(k) or "").strip() for k in ("title", "label", "placeholder", "id")):

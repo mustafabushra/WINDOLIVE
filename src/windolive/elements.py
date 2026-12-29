@@ -17,13 +17,15 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import math
 import time
 import unicodedata
 from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import dataclass, field
 from typing import Any
 
-from .commands import element_name, element_role, quote
+from .commands import NAME_KEYS, element_describe, element_name, element_role, quote
+from .fast.text import fold
 
 MAX_ELEMENTS = 250  # what the prompt may carry; the client sends at most this many
 MAX_WIRE_ELEMENTS = 300  # a table longer than this is refused outright
@@ -57,6 +59,11 @@ ACTIONABLE = {
     "AXIncrementor",
     "AXColorWell",
 }
+
+CONTENT_ROLES = frozenset({"text", "statictext", "image"})  # what a control shows, not a control
+# How far beside its named control a click may land and still be meant for it,
+# as a share of the frame's longer side: about a button's height.
+AIM_REACH = 0.04
 
 
 def _printable_chars(text: str) -> Iterator[str]:
@@ -129,6 +136,53 @@ class ElementTable:
             out.append(f"{line} @{cx},{cy}")
         return out
 
+    def controls_at(self, x: int, y: int) -> list[tuple[int, dict]]:
+        """The controls under a point, the smallest first. A text or a
+        picture is what a control shows, not a control."""
+        under = [(n, el) for n, el in self.elements.items() if element_role(el) not in CONTENT_ROLES and _in(el, x, y)]
+        return sorted(under, key=lambda u: (u[1]["w"] * u[1]["h"], u[0]))
+
+    def aim(self, x: int, y: int, name: str) -> tuple[int, int] | str | None:
+        """Where a click at x, y that the model said is for `name` belongs.
+
+        None: where it is. It lands on a control of that name, or the list
+        does not settle which one is meant (none near by, several, or a list
+        that was cut short and may lack the right one).
+        A point: the middle of the one control of that name, which the click
+        only just missed.
+        A str: why it must not run. It lands on another control."""
+        wanted = _name_key(name)
+        if not wanted:
+            return None
+        under = self.controls_at(x, y)
+        if any(_goes_by(el, wanted) for _, el in under) or self.truncated:
+            return None
+        reach = AIM_REACH * max(self.width, self.height)
+        on_top = any(el.get("layer") for el in self.elements.values())
+        near = [
+            (n, el)
+            for n, el in self.elements.items()
+            if element_role(el) not in CONTENT_ROLES
+            and el.get("enabled") is not False
+            and (el.get("layer") or not on_top)  # behind an open menu or dialog nothing is meant
+            and _goes_by(el, wanted)
+            and _gap(el, x, y) <= reach
+        ]
+        if len(near) != 1:
+            return None
+        n, el = near[0]
+        cx, cy = el["x"] + el["w"] // 2, el["y"] + el["h"] // 2
+        at_middle = self.controls_at(cx, cy)
+        if not at_middle or at_middle[0][0] != n:
+            return None  # something else sits on its middle
+        # A row or a pane around the control is not another target; a control beside it is.
+        other = next((o for _, o in under if element_name(o) and not _in(o, cx, cy)), None)
+        if other is not None:
+            return (
+                f"that point is {element_describe(other)}, not {quote(name)}. {quote(name)} is #{n}: write press #{n}"
+            )
+        return cx, cy
+
     def state_text(self, limit: int = 40) -> str:
         """Names and values for a decision question ("App state ...")."""
         parts = []
@@ -141,6 +195,26 @@ class ElementTable:
                 s += f" = {quote(value[:PROMPT_VALUE_CHARS])}"
             parts.append(s)
         return "; ".join(parts)
+
+
+def _in(el: dict, x: int, y: int) -> bool:
+    return el["x"] <= x < el["x"] + el["w"] and el["y"] <= y < el["y"] + el["h"]
+
+
+def _gap(el: dict, x: int, y: int) -> float:
+    """How far a point is from an element's edge; 0 inside it."""
+    dx = max(el["x"] - x, 0, x - (el["x"] + el["w"] - 1))
+    dy = max(el["y"] - y, 0, y - (el["y"] + el["h"] - 1))
+    return math.hypot(dx, dy)
+
+
+def _name_key(name: str) -> str:
+    """One spelling of a control's name: "Save as…" is "save as", "إرسال" is "ارسال"."""
+    return " ".join(fold(name).split()).strip(" .:*")
+
+
+def _goes_by(el: dict, wanted: str) -> bool:
+    return any(isinstance(v := el.get(k), str) and _name_key(v) == wanted for k in NAME_KEYS)
 
 
 def parse_table(data: dict) -> ElementTable:
